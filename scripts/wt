@@ -169,7 +169,9 @@ CAVEATS
   Git may partially delete files and unregister a worktree even on failure.
   close snapshots linked Git metadata under <common-dir>/wt-close.XXXXXXXX.
   If identity changed or recovery failed, that snapshot is retained for manual
-  inspection; it cannot restore files Git already deleted. Never prune or
+  inspection; it cannot restore files Git already deleted. A successful close
+  also removes older snapshots with matching branch, links and original directory
+  identity. Unrelated or incomplete evidence is retained. Never prune or
   force-delete a partial checkout to bypass the failure.
   Workflow approval belongs to the caller; land does not ask for confirmation.
   archive requires an explicit reason and preserves ignored files and branches.
@@ -1340,6 +1342,33 @@ EOF
         done
     }
 
+    _close_snapshot_matches() {
+        local candidate="$1"
+        local snapshot="$2"
+        local metadata_file
+        local original_path
+        local expected_path
+        local original_identity
+        local expected_identity
+        [ -d "$candidate" ] && [ ! -L "$candidate" ] &&
+            [ -d "$candidate/admin" ] && [ ! -L "$candidate/admin" ] || return 1
+        for metadata_file in gitfile admin/HEAD admin/gitdir admin/commondir; do
+            [ -f "$candidate/$metadata_file" ] && [ ! -L "$candidate/$metadata_file" ] &&
+                cmp -s "$candidate/$metadata_file" "$snapshot/$metadata_file" || return 1
+        done
+        for metadata_file in before identities; do
+            [ -f "$candidate/$metadata_file" ] && [ ! -L "$candidate/$metadata_file" ] || return 1
+        done
+        # The first inventory entry is the original worktree root, including in legacy snapshots
+        IFS= read -r -d '' original_path < "$candidate/before" &&
+            IFS= read -r -d '' expected_path < "$snapshot/before" &&
+            [ "$original_path" = "$expected_path" ] || return 1
+        IFS= read -r original_identity < "$candidate/identities" &&
+            IFS= read -r expected_identity < "$snapshot/identities" &&
+            [ -n "$original_identity" ] &&
+            [ "${original_identity%:*}" = "${expected_identity%:*}" ]
+    }
+
     _close_content_fingerprint() {
         local path="$1"
         local identity
@@ -1579,6 +1608,11 @@ EOF
         local retry_ready=0
         local changes_status
         local directory_removed=0
+        local older_snapshots=()
+        local older_identities=()
+        local candidate
+        local candidate_identity
+        local snapshot_index
 
         _load_task "$supplied" || return $?
         _require_available_task_worktree || return $?
@@ -1647,6 +1681,14 @@ EOF
             _error "Recovery snapshot retained: $snapshot"
             return 1
         fi
+        for candidate in "$WT_COMMON_DIR"/wt-close.*; do
+            [ "$candidate" != "$snapshot" ] || continue
+            candidate_identity="$(_directory_identity "$candidate")" || continue
+            if _close_snapshot_matches "$candidate" "$snapshot"; then
+                older_snapshots+=("$candidate")
+                older_identities+=("$candidate_identity")
+            fi
+        done
         # Git can delete registration even when recursive directory removal fails
         WT_CALLER_TOP="$WT_PRIMARY_PATH"
         if ! _close_repository_matches "$primary" "$primary_identity" "$WT_COMMON_DIR" "$common_identity" "$WT_INTEGRATION_REF" "$primary_head" "$WT_TASK_REF" "$task_head" ||
@@ -1755,13 +1797,13 @@ EOF
             _error "Recovery snapshot retained: $snapshot"
             return 1
         }
-        rm -rf -- "$snapshot" || return 1
         if [ "$replayed" -eq 1 ]; then
             git branch -D "$WT_TASK_BRANCH" >&2
         else
             git branch -d "$WT_TASK_BRANCH" >&2
         fi || {
             _error "Worktree removal succeeded but the local branch was retained: $WT_TASK_BRANCH"
+            _error "Recovery snapshot retained: $snapshot"
             return 1
         }
         _branch_exists "$WT_TASK_REF"
@@ -1771,6 +1813,20 @@ EOF
             _error "Git still reports the local task branch after deletion"
             return 1
         }
+        for ((snapshot_index=0; snapshot_index<${#older_snapshots[@]}; snapshot_index++)); do
+            candidate="${older_snapshots[$snapshot_index]}"
+            if [ "$(_directory_identity "$candidate")" = "${older_identities[$snapshot_index]}" ] &&
+                _close_snapshot_matches "$candidate" "$snapshot"; then
+                rm -rf -- "$candidate" || {
+                    _error "Cannot remove older recovery snapshot: $candidate"
+                    _error "Recovery snapshot retained: $snapshot"
+                    return 1
+                }
+            else
+                _warn "Older recovery snapshot changed; retained: $candidate"
+            fi
+        done
+        rm -rf -- "$snapshot" || return 1
         if [ "$WT_PARENT_OWNED" -eq 1 ]; then
             rm -f -- "$marker"
             if ! rmdir "$parent" 2>/dev/null; then

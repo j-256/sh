@@ -649,6 +649,105 @@ test_close_preserves_directory_symlink_on_remove_failure() {
     assert_stderr_contains "symlink replacement keeps recovery snapshot" "Recovery snapshot retained"
 }
 
+test_close_removes_older_matching_snapshots_after_success() {
+    local repo; repo="$(init_repo)"
+    local worktree; worktree="$(start_task "$repo" task/retry-close)" || { fixture_setup_failed; return 1; }
+    inject_remove_failure registered
+    run_wt_from "$repo" close task/retry-close
+    assert_rc "failed close retains evidence" 1
+    local snapshots=("$repo"/.git/wt-close.*)
+    local old_snapshot="${snapshots[0]}"
+    assert_dir_exists "failed close creates a snapshot" "$old_snapshot"
+    run_wt_from "$repo" close task/retry-close
+    assert_rc "repeated failed close retains evidence" 1
+    snapshots=("$repo"/.git/wt-close.*)
+    assert_eq "each failed close preserves its evidence" "${#snapshots[@]}" 2
+    rm "$SHIM_DIR/git"
+
+    run_wt_from "$repo" close task/retry-close
+    assert_rc "later close succeeds" 0
+    local snapshot
+    for snapshot in "${snapshots[@]}"; do
+        assert_path_absent "successful close removes prior snapshot" "$snapshot"
+    done
+    snapshots=("$repo"/.git/wt-close.*)
+    assert_path_absent "successful close leaves no matching snapshots" "${snapshots[0]}"
+}
+
+test_close_preserves_unrelated_or_uncertain_snapshots() {
+    local repo; repo="$(init_repo)"
+    local worktree; worktree="$(start_task "$repo" task/snapshot-owner)" || { fixture_setup_failed; return 1; }
+    inject_remove_failure registered
+    run_wt_from "$repo" close task/snapshot-owner
+    assert_rc "first close fails" 1
+    local snapshots=("$repo"/.git/wt-close.*)
+    local original="${snapshots[0]}"
+    local kind
+    for kind in other-branch other-path other-identity incomplete; do
+        cp -RP "$original" "$repo/.git/wt-close.$kind"
+    done
+    printf 'ref: refs/heads/other-task\n' > "$repo/.git/wt-close.other-branch/admin/HEAD"
+    printf '/other/worktree\0' > "$repo/.git/wt-close.other-path/before"
+    printf '0:0:0\n' > "$repo/.git/wt-close.other-identity/identities"
+    rm "$repo/.git/wt-close.incomplete/identities"
+    ln -s "$original" "$repo/.git/wt-close.symlink"
+    rm "$SHIM_DIR/git"
+
+    run_wt_from "$repo" close task/snapshot-owner
+    assert_rc "close succeeds with unrelated evidence present" 0
+    assert_path_absent "matching snapshot is removed" "$original"
+    for kind in other-branch other-path other-identity incomplete; do
+        assert_dir_exists "preserves $kind evidence" "$repo/.git/wt-close.$kind"
+    done
+    [ -L "$repo/.git/wt-close.symlink" ]
+    assert_eq "does not remove symlinked snapshots" "$?" 0
+}
+
+test_close_keeps_evidence_if_branch_deletion_fails() {
+    local repo; repo="$(init_repo)"
+    local worktree; worktree="$(start_task "$repo" task/branch-delete)" || { fixture_setup_failed; return 1; }
+    inject_remove_failure registered
+    run_wt_from "$repo" close task/branch-delete
+    assert_rc "initial close retains evidence" 1
+    local snapshots=("$repo"/.git/wt-close.*)
+    local original="${snapshots[0]}"
+    cat > "$SHIM_DIR/git" <<'SHIM'
+#!/bin/bash
+if [ "$1" = branch ] && [ "$2" = -d ]; then exit 1; fi
+exec "$WT_REAL_GIT" "$@"
+SHIM
+    run_wt_from "$repo" close task/branch-delete
+    assert_rc "branch deletion failure remains a failure" 1
+    assert_dir_exists "older evidence survives incomplete close" "$original"
+    snapshots=("$repo"/.git/wt-close.*)
+    assert_eq "current evidence survives incomplete close" "${#snapshots[@]}" 2
+    assert_stderr_contains "branch failure reports evidence" 'Recovery snapshot retained'
+}
+
+test_close_revalidates_older_snapshot_before_cleanup() {
+    local repo; repo="$(init_repo)"
+    local worktree; worktree="$(start_task "$repo" task/changed-snapshot)" || { fixture_setup_failed; return 1; }
+    inject_remove_failure registered
+    run_wt_from "$repo" close task/changed-snapshot
+    assert_rc "initial close fails" 1
+    local snapshots=("$repo"/.git/wt-close.*)
+    export WT_OLDER_SNAPSHOT="${snapshots[0]}"
+    cat > "$SHIM_DIR/git" <<'SHIM'
+#!/bin/bash
+if [ "$1" = branch ] && [ "$2" = -d ]; then
+    mv "$WT_OLDER_SNAPSHOT" "$WT_OLDER_SNAPSHOT.saved"
+    mkdir "$WT_OLDER_SNAPSHOT"
+    printf 'replacement data\n' > "$WT_OLDER_SNAPSHOT/notes.txt"
+fi
+exec "$WT_REAL_GIT" "$@"
+SHIM
+    run_wt_from "$repo" close task/changed-snapshot
+    assert_rc "close succeeds while preserving changed evidence" 0
+    assert_file_exists "replacement snapshot data survives" "$WT_OLDER_SNAPSHOT/notes.txt"
+    assert_dir_exists "moved snapshot is not swept" "$WT_OLDER_SNAPSHOT.saved"
+    assert_stderr_contains "changed snapshot is reported" 'Older recovery snapshot changed'
+}
+
 test_close_keeps_snapshot_when_registration_inspection_fails() {
     local repo; repo="$(init_repo)"
     local worktree; worktree="$(start_task "$repo" task/scan-failed)" || { fixture_setup_failed; return 1; }
