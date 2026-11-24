@@ -700,6 +700,39 @@ SHIM
     assert_stderr_contains "snapshot failure explains no removal" "removal was not attempted"
 }
 
+test_close_preserves_contents_when_inventory_inspection_fails() {
+    local mode
+    for mode in hash identity; do
+        local repo; repo="$(init_repo "$TEST_DIR/$mode")"
+        local worktree; worktree="$(start_task "$repo" "task/$mode")" || { fixture_setup_failed; return 1; }
+        mkdir "$worktree/ignored"
+        printf 'generated\n' > "$worktree/ignored/output.js"
+        export WT_INVENTORY_FAILURE="$mode"
+        export WT_REAL_GIT; WT_REAL_GIT="$(command -v git)"
+        export WT_REAL_STAT; WT_REAL_STAT="$(command -v stat)"
+        cat > "$SHIM_DIR/git" <<'SHIM'
+#!/bin/bash
+if [ "$WT_INVENTORY_FAILURE" = hash ] && [ "$1" = hash-object ] && [ "${3:-}" = --stdin-paths ]; then exit 1; fi
+exec "$WT_REAL_GIT" "$@"
+SHIM
+        cat > "$SHIM_DIR/stat" <<'SHIM'
+#!/bin/bash
+if [ "$WT_INVENTORY_FAILURE" = identity ] && [ "$#" -gt 3 ]; then
+    case "$2" in '%d:%i:%p'|'%d:%i:%f') exit 1 ;; esac
+fi
+exec "$WT_REAL_STAT" "$@"
+SHIM
+        chmod +x "$SHIM_DIR/git" "$SHIM_DIR/stat"
+        run_wt_from "$repo" close "task/$mode"
+        assert_rc "$mode inventory failure refuses removal" 1
+        assert_file_exists "$mode inventory failure keeps source" "$worktree/base.txt"
+        assert_file_exists "$mode inventory failure keeps ignored output" "$worktree/ignored/output.js"
+        assert_eq "$mode inventory failure keeps registration" "$(git -C "$worktree" branch --show-current)" "task/$mode"
+        assert_stderr_contains "$mode inventory failure retains evidence" 'Recovery snapshot retained'
+        rm "$SHIM_DIR/git" "$SHIM_DIR/stat"
+    done
+}
+
 test_close_reports_nonzero_remove_even_when_directory_vanished() {
     local repo; repo="$(init_repo)"
     local worktree; worktree="$(start_task "$repo" task/vanished)" || { fixture_setup_failed; return 1; }
@@ -711,6 +744,7 @@ test_close_reports_nonzero_remove_even_when_directory_vanished() {
     git -C "$repo" show-ref --verify --quiet refs/heads/task/vanished
     assert_eq "nonzero removal retains branch" "$?" 0
     assert_stderr_contains "removed-directory outcome is explicit" "directory and registration were removed"
+    assert_stderr_contains "nonzero removal retains diagnostic evidence" "Recovery snapshot retained"
 }
 
 test_close_succeeds_when_called_from_task_directory() {
@@ -798,7 +832,7 @@ if [ "$1" = worktree ] && [ "$2" = remove ]; then
             mkdir "$worktree/.DS_Store"
             printf 'keep\n' > "$worktree/.DS_Store/notes.txt"
             exit 1 ;;
-        replaced-link|replaced-admin|replaced-common|status-failed|primary-moved|locked)
+        replaced-link|replaced-admin|replaced-common|status-failed|primary-moved|primary-dirty|locked)
             printf 'late metadata\n' > "$worktree/.DS_Store"
             case "$WT_FINDER_RACE" in
                 replaced-link)
@@ -815,22 +849,34 @@ if [ "$1" = worktree ] && [ "$2" = remove ]; then
                     rm "$worktree/.git" ;;
                 primary-moved)
                     "$WT_REAL_GIT" -c user.name='WT Test' -c user.email='wt@example.invalid' commit --allow-empty -qm concurrent -- base.txt ;;
+                primary-dirty) printf 'concurrent primary edit\n' > base.txt ;;
                 locked) "$WT_REAL_GIT" worktree lock "$worktree" ;;
             esac
             exit 1 ;;
     esac
     # Emulate Git deleting tracked content before ENOTEMPTY and registry removal
     rm "$worktree/base.txt"
-    [ "$WT_FINDER_RACE" = partial-tracked ] || rm "$worktree/.gitignore"
+    case "$WT_FINDER_RACE" in partial-tracked|artifacts|changed-artifact|changed-source|new-ignored|staged-residue|replaced-parent|changed-dependency-link) ;; *) rm "$worktree/.gitignore" ;; esac
     mkdir -p "$worktree/nested space/deeper" "$worktree/ignored"
     printf 'Finder metadata\n' > "$worktree/.DS_Store"
     printf 'Finder metadata\n' > "$worktree/nested space/deeper/.DS_Store"
     printf 'Finder metadata\n' > "$worktree/ignored/.DS_Store"
     case "$WT_FINDER_RACE" in
+        replaced-parent)
+            mv "$worktree/ignored/node_modules/pkg" "$TEST_DIR/original-pkg"
+            mkdir "$worktree/ignored/node_modules/pkg"
+            mv "$TEST_DIR/original-pkg/index.js" "$worktree/ignored/node_modules/pkg/index.js" ;;
+        changed-dependency-link)
+            rm "$worktree/ignored/node_modules/tool"
+            ln -s "$TEST_DIR/keep" "$worktree/ignored/node_modules/tool" ;;
+        changed-artifact) printf 'changed dependency\n' > "$worktree/ignored/node_modules/pkg/index.js" ;;
+        changed-source) printf 'concurrent source edit\n' > "$worktree/.gitignore" ;;
+        new-ignored) printf 'new ignored user data\n' > "$worktree/ignored/new.txt" ;;
+        staged-residue) printf 'staged user data\n' > "$worktree/staged.txt"; "$WT_REAL_GIT" -C "$worktree" add staged.txt ;;
         unknown) printf 'new user data\n' > "$worktree/notes.txt" ;;
         ignored-unknown) printf 'generated or user data\n' > "$worktree/ignored/notes.txt" ;;
         partial-admin) rm "$WT_REMOVE_ADMIN/index" ;;
-        retained-admin) ;;
+        retained-admin|staged-residue) ;;
         *) rm -rf "$WT_REMOVE_ADMIN"; rm "$worktree/.git" ;;
     esac
     printf 'error: failed to delete worktree: Directory not empty\n' >&2
@@ -857,7 +903,7 @@ test_close_sweeps_ordinary_nested_and_ignored_metadata_before_git_removal() {
 
 test_close_recovery_rechecks_identity_heads_locks_and_inspection() {
     local mode
-    for mode in replaced-link replaced-admin replaced-common status-failed primary-moved locked; do
+    for mode in replaced-link replaced-admin replaced-common status-failed primary-moved primary-dirty locked; do
         local repo; repo="$(init_repo "$TEST_DIR/$mode")"
         local worktree; worktree="$(start_task "$repo" "task/$mode")" || { fixture_setup_failed; return 1; }
         inject_finder_race "$mode"
@@ -929,6 +975,7 @@ SHIM
 test_close_retries_metadata_created_after_initial_sweep() {
     local repo; repo="$(init_repo)"
     local worktree; worktree="$(start_task "$repo" task/late-finder)" || { fixture_setup_failed; return 1; }
+    printf 'initial Finder metadata\n' > "$worktree/.DS_Store"
     inject_finder_race late
     run_wt_from "$worktree" close
     assert_rc "late Finder metadata is retried safely" 0
@@ -953,6 +1000,91 @@ test_close_finishes_only_finder_residue_after_git_deletes_tracked_files() {
     done
 }
 
+test_close_recovers_unchanged_tracked_and_ignored_artifact_residue() {
+    local mode
+    for mode in partial-tracked artifacts; do
+        local repo; repo="$(init_repo "$TEST_DIR/$mode")"
+        local worktree; worktree="$(start_task "$repo" "task/$mode")" || { fixture_setup_failed; return 1; }
+        mkdir -p "$worktree/ignored/node_modules/pkg" "$worktree/ignored/node_modules/.bin" "$worktree/ignored/build"
+        printf 'dependency\n' > "$worktree/ignored/node_modules/pkg/index.js"
+        printf 'generated\n' > "$worktree/ignored/build/output.js"
+        printf 'odd filename\n' > "$worktree/ignored/build/quote\" slash\\ tab"$'\t newline\n'".js"
+        ln -s ../pkg/index.js "$worktree/ignored/node_modules/.bin/tool"
+        inject_finder_race "$mode"
+        run_wt_from "$repo" close "task/$mode"
+        assert_rc "$mode recovers without manual artifact deletion" 0
+        assert_path_absent "$mode removes the disposable tree" "$worktree"
+        assert_path_absent "$mode removes registration" "$WT_REMOVE_ADMIN"
+        git -C "$repo" show-ref --verify --quiet "refs/heads/task/$mode"
+        assert_eq "$mode deletes the integrated branch" "$?" 1
+        rm "$SHIM_DIR/git" "$TEST_DIR/race-injected" "$TEST_DIR/remove.calls"
+    done
+}
+
+test_close_preserves_parent_replaced_after_residue_classification() {
+    local repo; repo="$(init_repo)"
+    local worktree; worktree="$(start_task "$repo" task/late-parent)" || { fixture_setup_failed; return 1; }
+    mkdir -p "$worktree/ignored/node_modules/pkg"
+    printf 'dependency\n' > "$worktree/ignored/node_modules/pkg/index.js"
+    inject_finder_race artifacts
+    # Interpose exactly after the second successful classification, before leaf deletion
+    cat > "$TEST_DIR/interposition" <<'HOOK'
+    _classify_close_residue() {
+        _classify_close_residue_actual "$@" || return 1
+        if [ ! -e "$TEST_DIR/classified-once" ]; then
+            : > "$TEST_DIR/classified-once"
+        else
+            mv "$1/ignored/node_modules/pkg" "$TEST_DIR/moved-pkg" || return 1
+            ln -s "$TEST_DIR/moved-pkg" "$1/ignored/node_modules/pkg" || return 1
+        fi
+    }
+HOOK
+    awk -v hook="$TEST_DIR/interposition" '
+        /    _classify_close_residue\(\) \{/ { sub("_classify_close_residue", "_classify_close_residue_actual") }
+        /    _remove_close_residue\(\) \{/ { while ((getline line < hook) > 0) print line; close(hook) }
+        { print }
+    ' "$UNDER_TEST" > "$TEST_DIR/wt"
+    chmod +x "$TEST_DIR/wt"
+    local UNDER_TEST="$TEST_DIR/wt"
+    run_wt_from "$repo" close task/late-parent
+    assert_rc "late parent replacement refuses recovery" 1
+    assert_eq "moved dependency survives outside the worktree" "$(cat "$TEST_DIR/moved-pkg/index.js")" dependency
+    assert_eq "replacement symlink survives" "$(readlink "$worktree/ignored/node_modules/pkg")" "$TEST_DIR/moved-pkg"
+    assert_eq "late replacement retains registration" "$(git -C "$worktree" branch --show-current)" task/late-parent
+    git -C "$repo" show-ref --verify --quiet refs/heads/task/late-parent
+    assert_eq "late replacement retains branch" "$?" 0
+    assert_stderr_contains "late replacement retains snapshot" 'Recovery snapshot retained'
+}
+
+test_close_preserves_changed_or_new_residue_after_partial_removal() {
+    local mode
+    for mode in changed-artifact changed-source new-ignored staged-residue replaced-parent changed-dependency-link; do
+        local repo; repo="$(init_repo "$TEST_DIR/$mode")"
+        local worktree; worktree="$(start_task "$repo" "task/$mode")" || { fixture_setup_failed; return 1; }
+        mkdir -p "$worktree/ignored/node_modules/pkg"
+        printf 'dependency\n' > "$worktree/ignored/node_modules/pkg/index.js"
+        printf 'external data\n' > "$TEST_DIR/keep"
+        ln -s pkg/index.js "$worktree/ignored/node_modules/tool"
+        inject_finder_race "$mode"
+        run_wt_from "$repo" close "task/$mode"
+        assert_rc "$mode refuses to discard uncertain residue" 1
+        assert_file_exists "$mode classifies before deleting known artifacts" "$worktree/ignored/node_modules/pkg/index.js"
+        assert_file_exists "$mode preserves remaining source" "$worktree/.gitignore"
+        assert_eq "$mode keeps registration" "$(git -C "$worktree" branch --show-current)" "task/$mode"
+        git -C "$repo" show-ref --verify --quiet "refs/heads/task/$mode"
+        assert_eq "$mode keeps branch" "$?" 0
+        assert_stderr_contains "$mode retains recovery evidence" 'Recovery snapshot retained'
+        case "$mode" in
+            changed-artifact) assert_eq "changed ignored contents survive" "$(cat "$worktree/ignored/node_modules/pkg/index.js")" 'changed dependency' ;;
+            changed-source) assert_eq "changed tracked contents survive" "$(cat "$worktree/.gitignore")" 'concurrent source edit' ;;
+            new-ignored) assert_eq "new ignored contents survive" "$(cat "$worktree/ignored/new.txt")" 'new ignored user data' ;;
+            changed-dependency-link) assert_eq "changed dependency target survives" "$(readlink "$worktree/ignored/node_modules/tool")" "$TEST_DIR/keep" ;;
+            staged-residue) assert_eq "staged contents survive" "$(git -C "$worktree" show :staged.txt)" 'staged user data' ;;
+        esac
+        rm "$SHIM_DIR/git" "$TEST_DIR/race-injected" "$TEST_DIR/remove.calls"
+    done
+}
+
 test_close_bounds_repeated_finder_failure() {
     local repo; repo="$(init_repo)"
     local worktree; worktree="$(start_task "$repo" task/repeated-finder)" || { fixture_setup_failed; return 1; }
@@ -967,7 +1099,7 @@ test_close_bounds_repeated_finder_failure() {
 
 test_close_does_not_restore_partial_tracked_deletions_or_remove_unknown_residue() {
     local mode
-    for mode in partial-tracked unknown ignored-unknown partial-admin; do
+    for mode in unknown ignored-unknown partial-admin; do
         local repo; repo="$(init_repo "$TEST_DIR/$mode")"
         local worktree; worktree="$(start_task "$repo" "task/$mode")" || { fixture_setup_failed; return 1; }
         inject_finder_race "$mode"
@@ -1032,11 +1164,30 @@ test_close_refuses_initial_metadata_symlinks_and_directories() {
     done
 }
 
+test_close_preserves_initialized_submodule_on_native_refusal() {
+    local module; module="$(init_repo "$TEST_DIR/module")"
+    local repo; repo="$(init_repo)"
+    git -c protocol.file.allow=always -C "$repo" submodule add -q "$module" dependency
+    git -C "$repo" commit -qm 'Add fixture dependency' -- .gitmodules dependency
+    local worktree; worktree="$(start_task "$repo" task/submodule)" || { fixture_setup_failed; return 1; }
+    git -c protocol.file.allow=always -C "$worktree" submodule update --init -q
+    run_wt_from "$repo" close task/submodule
+    assert_rc "native initialized submodule refusal is preserved" 1
+    assert_file_exists "submodule source survives" "$worktree/dependency/base.txt"
+    assert_file_exists "task source survives" "$worktree/base.txt"
+    assert_eq "submodule refusal retains registration" "$(git -C "$worktree" branch --show-current)" task/submodule
+    git -C "$repo" show-ref --verify --quiet refs/heads/task/submodule
+    assert_eq "submodule refusal retains branch" "$?" 0
+}
+
 test_close_removes_ignored_files_with_worktree() {
     local repo; repo="$(init_repo)"
     local worktree; worktree="$(start_task "$repo" task/ignored)" || { fixture_setup_failed; return 1; }
-    mkdir -p "$worktree/ignored"
-    printf 'generated\n' > "$worktree/ignored/artifact.txt"
+    mkdir -p "$worktree/ignored/node_modules/pkg" "$worktree/ignored/build"
+    printf 'generated\n' > "$worktree/ignored/build/artifact.txt"
+    printf 'dependency\n' > "$worktree/ignored/node_modules/pkg/index.js"
+    printf 'metadata\n' > "$worktree/.DS_Store"
+    printf 'metadata\n' > "$worktree/ignored/node_modules/.DS_Store"
 
     run_wt_from "$worktree" status
     assert_rc "ignored status exits 0" 0

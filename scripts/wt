@@ -123,9 +123,10 @@ PRECONDITIONS
   cleanup. Symlinks and directories named .DS_Store refuse cleanup.
   Failed removal retains the task branch and restores a lost registration only
   when the directory, branch, and Git-link identity are unchanged. One non-forcing
-  retry is allowed for a clean checkout with late Finder metadata, or a directory
-  containing only untracked Finder metadata, empty directories and its Git link.
-  Other partial outcomes require inspection; tracked deletions are never restored.
+  retry is allowed after revalidating contents against a pre-removal inventory.
+  Unchanged tracked files, ignored artifacts and regular Finder metadata can be
+  removed individually. New or changed data stops recovery and retains evidence.
+  Tracked deletions are never restored. Keep durable data outside ignored paths.
 
   Before start, committed attributes are checked for default and named git-crypt
   filters in the checkout selection, including cone-mode root and ancestor files.
@@ -1339,49 +1340,199 @@ EOF
         done
     }
 
-    _remove_finder_residue() {
+    _close_content_fingerprint() {
+        local path="$1"
+        local identity
+        local digest
+        local target
+        identity="$(stat -c '%d:%i:%f' "$path" 2>/dev/null || stat -f '%d:%i:%p' "$path" 2>/dev/null)" || return 1
+        if [ -L "$path" ]; then
+            target="$(readlink "$path" && printf '.')" || return 1
+            digest="$(printf '%s' "$target" | git hash-object --stdin)" || return 1
+            printf 'link:%s:%s\n' "$identity" "$digest"
+        elif [ -f "$path" ]; then
+            digest="$(git hash-object --no-filters -- "$path")" || return 1
+            printf 'file:%s:%s\n' "$identity" "$digest"
+        else
+            return 1
+        fi
+    }
+
+    _snapshot_close_contents() {
+        local worktree="$1"
+        local snapshot="$2"
+        local path
+        local relative
+        local identity
+        local digest
+        local kind
+        local source
+        local quoted
+        local target
+        local entries
+        local link_index=0
+        # Preserve native Git submodule refusal; never recover by deleting gitlinks
+        entries="$(git -C "$worktree" ls-files --stage)" || return 1
+        case "$entries" in 160000*|*$'\n'160000*) : > "$snapshot/no-content-recovery" ;; esac
+        mkdir "$snapshot/files" || return 1
+        find "$worktree" -name .git -prune -o -print0 > "$snapshot/before" || return 1
+        # Both stat variants emit one identity per argument, without printing filenames
+        if stat -c '%d:%i:%f' "$worktree" >/dev/null 2>&1; then
+            xargs -0 stat -c '%d:%i:%f' -- < "$snapshot/before" > "$snapshot/identities" || return 1
+        else
+            xargs -0 stat -f '%d:%i:%p' < "$snapshot/before" > "$snapshot/identities" || return 1
+        fi
+        : > "$snapshot/directories" || return 1
+        : > "$snapshot/mkdirs" || return 1
+        : > "$snapshot/leaves" || return 1
+        : > "$snapshot/hash-input" || return 1
+        while IFS= read -r -d '' path; do
+            IFS= read -r identity <&3 || return 1
+            [ "$path" != "$worktree" ] || continue
+            relative="${path#"$worktree"/}"
+            if [ -d "$path" ] && [ ! -L "$path" ]; then
+                printf '%s\0%s\0' "$path" "${identity%:*}" >> "$snapshot/directories" || return 1
+                printf '%s\0' "$snapshot/files/$relative" >> "$snapshot/mkdirs" || return 1
+                continue
+            elif [ -L "$path" ]; then
+                kind="link"
+                source="$snapshot/link-$link_index"
+                link_index=$((link_index + 1))
+                target="$(readlink "$path" && printf '.')" || return 1
+                printf '%s' "$target" > "$source" || return 1
+            elif [ -f "$path" ]; then
+                kind="file"
+                source="$path"
+            else
+                return 1
+            fi
+            printf '%s\0%s\0%s\0' "$relative" "$identity" "$kind" >> "$snapshot/leaves" || return 1
+            # Git's stdin path protocol accepts C-quoted names, including embedded newlines
+            quoted="${source//\\/\\\\}"
+            quoted="${quoted//\"/\\\"}"
+            quoted="${quoted//$'\n'/\\n}"
+            quoted="${quoted//$'\r'/\\r}"
+            quoted="${quoted//$'\t'/\\t}"
+            printf '"%s"\n' "$quoted" >> "$snapshot/hash-input" || return 1
+        done < "$snapshot/before" 3< "$snapshot/identities"
+        if [ -s "$snapshot/mkdirs" ]; then
+            xargs -0 mkdir -p < "$snapshot/mkdirs" || return 1
+        fi
+        git hash-object --no-filters --stdin-paths < "$snapshot/hash-input" > "$snapshot/hashes" || return 1
+        while IFS= read -r -d '' relative && IFS= read -r -d '' identity && IFS= read -r -d '' kind; do
+            IFS= read -r digest <&3 || return 1
+            printf '%s:%s:%s\n' "$kind" "$identity" "$digest" > "$snapshot/files/$relative" || return 1
+        done < "$snapshot/leaves" 3< "$snapshot/hashes"
+    }
+
+    _close_residue_leaf_matches() {
+        local worktree="$1"
+        local snapshot="$2"
+        local relative="$3"
+        local tracked
+        case "$relative" in .DS_Store|*/.DS_Store)
+            _regular_finder_metadata "$worktree" "$relative" || return 1
+            tracked="$(git --literal-pathspecs -C "$worktree" ls-files -- "$relative")" || return 1
+            [ -n "$tracked" ] || return 0 ;;
+        esac
+        [ -f "$snapshot/files/$relative" ] &&
+            [ "$(_close_content_fingerprint "$worktree/$relative")" = "$(cat "$snapshot/files/$relative")" ]
+    }
+
+    _close_original_directories_match() {
+        local snapshot="$1"
+        local path
+        local identity
+        while IFS= read -r -d '' path && IFS= read -r -d '' identity; do
+            if [ -e "$path" ] || [ -L "$path" ]; then
+                [ "$(_directory_identity "$path")" = "$identity" ] || return 1
+            fi
+        done < "$snapshot/directories"
+    }
+
+    _classify_close_residue() {
+        local worktree="$1"
+        local snapshot="$2"
+        local path
+        local relative
+        local identity
+        local record
+        [ ! -e "$snapshot/no-content-recovery" ] || return 1
+        # Check original directories before traversing any potentially replaced parents
+        _close_original_directories_match "$snapshot" || return 1
+        find "$worktree" -depth -print0 > "$snapshot/residue" || return 1
+        : > "$snapshot/residue-directories" || return 1
+        while IFS= read -r -d '' path; do
+            relative="${path#"$worktree"/}"
+            if [ -d "$path" ] && [ ! -L "$path" ]; then
+                [ "${path##*/}" != .DS_Store ] || return 1
+                identity="$(_directory_identity "$path")" || return 1
+                printf '%s\0%s\0' "$path" "$identity" >> "$snapshot/residue-directories" || return 1
+                if [ "$path" = "$worktree" ]; then
+                    record="$snapshot/residue-dirs/identity"
+                else
+                    # Prefix every component so records cannot collide with children
+                    record="$snapshot/residue-dirs/d-${relative//\//\/d-}/identity"
+                fi
+                mkdir -p "${record%/*}" || return 1
+                printf '%s\n' "$identity" > "$record" || return 1
+            elif [ "$relative" = .git ]; then
+                [ -f "$path" ] && [ ! -L "$path" ] && cmp -s "$path" "$snapshot/gitfile" || return 1
+            else
+                _close_residue_leaf_matches "$worktree" "$snapshot" "$relative" || return 1
+            fi
+        done < "$snapshot/residue"
+        _close_original_directories_match "$snapshot"
+    }
+
+    _close_residue_parents_match() {
+        local worktree="$1"
+        local snapshot="$2"
+        local directory="${3%/*}"
+        local relative
+        local record
+        while :; do
+            if [ "$directory" = "$worktree" ]; then
+                record="$snapshot/residue-dirs/identity"
+            else
+                relative="${directory#"$worktree"/}"
+                record="$snapshot/residue-dirs/d-${relative//\//\/d-}/identity"
+            fi
+            [ -f "$record" ] && [ "$(_directory_identity "$directory")" = "$(cat "$record")" ] || return 1
+            [ "$directory" != "$worktree" ] || break
+            directory="${directory%/*}"
+        done
+    }
+
+    _remove_close_residue() {
         local worktree="$1"
         local snapshot="$2"
         local identity="$3"
         local path
         local relative
-        local tracked
         local index=0
-        local metadata_count=0
         local directory_identity
         local -a directories=()
         local -a identities=()
 
-        # Classify the entire remainder before deleting anything, including ignored files
-        find "$worktree" -depth -print0 > "$snapshot/residue" || return 1
+        _classify_close_residue "$worktree" "$snapshot" || return 1
+        while IFS= read -r -d '' path && IFS= read -r -d '' directory_identity; do
+            directories+=("$path")
+            identities+=("$directory_identity")
+        done < "$snapshot/residue-directories"
+        [ "$(_directory_identity "$worktree")" = "$identity" ] || return 1
         while IFS= read -r -d '' path; do
-            [ ! -L "$path" ] || return 1
             relative="${path#"$worktree"/}"
-            if [ -d "$path" ]; then
-                [ "${path##*/}" != .DS_Store ] || return 1
-                directory_identity="$(_directory_identity "$path")" || return 1
-                directories+=("$path")
-                identities+=("$directory_identity")
-            elif [ "$relative" = .git ]; then
-                [ -f "$path" ] && cmp -s "$path" "$snapshot/gitfile" || return 1
-            else
-                case "$relative" in .DS_Store|*/.DS_Store) ;; *) return 1 ;; esac
-                [ -f "$path" ] || return 1
-                tracked="$(git --literal-pathspecs -C "$worktree" ls-files -- "$relative")" || return 1
-                [ -z "$tracked" ] || return 1
-                metadata_count=$((metadata_count + 1))
+            [ "$path" != "$worktree" ] && [ "$relative" != .git ] || continue
+            if [ ! -d "$path" ] || [ -L "$path" ]; then
+                _close_residue_parents_match "$worktree" "$snapshot" "$path" || return 1
+                _close_residue_leaf_matches "$worktree" "$snapshot" "$relative" && rm -- "$path" || return 1
             fi
         done < "$snapshot/residue"
-        [ "$metadata_count" -gt 0 ] || return 1
-        [ "$(_directory_identity "$worktree")" = "$identity" ] || return 1
-        for path in "${directories[@]}"; do
-            [ "$(_directory_identity "$path")" = "${identities[$index]}" ] || return 1
-            index=$((index + 1))
-        done
-        _remove_untracked_ds_store "$worktree" || return 1
         index=0
         for path in "${directories[@]}"; do
             [ "$path" != "$worktree" ] || break
+            _close_residue_parents_match "$worktree" "$snapshot" "$path" || return 1
             [ "$(_directory_identity "$path")" = "${identities[$index]}" ] && rmdir "$path" || return 1
             index=$((index + 1))
         done
@@ -1427,7 +1578,6 @@ EOF
         local gitfile_identity
         local retry_ready=0
         local changes_status
-        local retain_snapshot=0
         local directory_removed=0
 
         _load_task "$supplied" || return $?
@@ -1492,6 +1642,11 @@ EOF
             _error "Recovery snapshot retained: $snapshot"
             return 1
         fi
+        if ! _snapshot_close_contents "$worktree" "$snapshot"; then
+            _error "Cannot inventory task contents; removal was not attempted"
+            _error "Recovery snapshot retained: $snapshot"
+            return 1
+        fi
         # Git can delete registration even when recursive directory removal fails
         WT_CALLER_TOP="$WT_PRIMARY_PATH"
         if ! _close_repository_matches "$primary" "$primary_identity" "$WT_COMMON_DIR" "$common_identity" "$WT_INTEGRATION_REF" "$primary_head" "$WT_TASK_REF" "$task_head" ||
@@ -1500,6 +1655,7 @@ EOF
             _error "Recovery snapshot retained: $snapshot"
             return 1
         fi
+        _require_clean "$worktree" "Task worktree" allow-ds-store || { _error "Recovery snapshot retained: $snapshot"; return 1; }
         _info "Removing integrated worktree $worktree"
         _remove_untracked_ds_store "$worktree" || { _error "Cannot remove task .DS_Store files; recovery snapshot retained: $snapshot"; return 1; }
         while [ "$attempt" -lt "$MAX_REMOVE_ATTEMPTS" ]; do
@@ -1524,7 +1680,7 @@ EOF
                 fi
                 if [ ! -e "$worktree" ] && [ ! -L "$worktree" ] && [ ! -e "$admin" ] && [ ! -L "$admin" ] && [ -z "$WT_TARGET_PATH" ]; then
                     _error "The directory and registration were removed despite the nonzero Git result"
-                    rm -rf -- "$snapshot" || return 1
+                    _error "Recovery snapshot retained: $snapshot"
                     return 1
                 fi
                 if [ -z "$WT_TARGET_PATH" ] && [ ! -e "$admin" ] && [ ! -L "$admin" ] &&
@@ -1553,35 +1709,32 @@ EOF
                     [ "$(git -C "$worktree" symbolic-ref HEAD)" = "$WT_TASK_REF" ] &&
                     _require_unlocked_task && _verify_close_identity &&
                     _require_no_operation "$worktree" "Task worktree" && _require_no_operation "$primary" "Primary worktree"; then
-                    # Never restore tracked deletions: retry only a clean checkout or Finder-only residue
+                    # Never restore tracked deletions; classify every surviving leaf against the inventory
                     GIT_OPTIONAL_LOCKS=0 _has_changes "$worktree" allow-ds-store
                     changes_status=$?
                     if ! _close_repository_matches "$primary" "$primary_identity" "$WT_COMMON_DIR" "$common_identity" "$WT_INTEGRATION_REF" "$primary_head" "$WT_TASK_REF" "$task_head" ||
                         ! _close_registration_matches "$worktree" "$admin" "$snapshot" "$identity" "$admin_identity" "$gitfile_identity"; then
                         changes_status=2
                     fi
-                    [ "$changes_status" -le 1 ] || retain_snapshot=1
-                    if [ "$changes_status" -eq 1 ]; then
-                        if _remove_untracked_ds_store "$worktree" && [ "$WT_DS_STORE_REMOVED" -gt 0 ]; then
-                            _warn "Retrying non-forcing removal after Finder metadata sweep: $worktree"
-                            continue
-                        fi
-                    elif [ "$changes_status" -eq 0 ]; then
-                        retain_snapshot=1
-                        if _remove_finder_residue "$worktree" "$snapshot" "$identity"; then
+                    if [ "$changes_status" -le 1 ] && _classify_close_residue "$worktree" "$snapshot" &&
+                        _require_clean "$primary" "Primary worktree" allow-ds-store &&
+                        _close_repository_matches "$primary" "$primary_identity" "$WT_COMMON_DIR" "$common_identity" "$WT_INTEGRATION_REF" "$primary_head" "$WT_TASK_REF" "$task_head" &&
+                        _close_registration_matches "$worktree" "$admin" "$snapshot" "$identity" "$admin_identity" "$gitfile_identity"; then
+                        if [ "$changes_status" -eq 1 ]; then
+                            if _remove_untracked_ds_store "$worktree" && [ "$WT_DS_STORE_REMOVED" -gt 0 ]; then
+                                _warn "Retrying non-forcing removal after Finder metadata sweep: $worktree"
+                                continue
+                            fi
+                        elif _remove_close_residue "$worktree" "$snapshot" "$identity"; then
                             directory_removed=1
-                            _warn "Retrying non-forcing removal after Finder-only residue cleanup: $worktree"
+                            _warn "Retrying non-forcing removal after verified residue cleanup: $worktree"
                             continue
                         fi
                     fi
                 fi
                 _error "Worktree removal failed; local branch retained: $WT_TASK_BRANCH"
                 [ "$attempt" -lt "$MAX_REMOVE_ATTEMPTS" ] || _error "Finder cleanup retry limit reached"
-                if [ "$retain_snapshot" -eq 0 ] && _close_registration_matches "$worktree" "$admin" "$snapshot" "$identity" "$admin_identity" "$gitfile_identity"; then
-                    rm -rf -- "$snapshot" || return 1
-                else
-                    _error "Recovery snapshot retained: $snapshot"
-                fi
+                _error "Recovery snapshot retained: $snapshot"
                 _error "Inspect remaining files at '$worktree' and git status before retrying $SCRIPT_NAME close"
                 return 1
             fi
