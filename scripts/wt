@@ -33,6 +33,8 @@ _wt() (
     case "$SCRIPT_NAME" in ""|bash|sh|zsh|dash) SCRIPT_NAME="wt" ;; esac
     SCRIPT_NAME="${WT_PROGRAM_NAME:-$SCRIPT_NAME}"
     local SECONDS_PER_DAY=86400
+    local CLOSE_RESIDUE_DIRECTORY_RETRY=5
+    local CLOSE_METADATA_RECOVERY_ENTRIES=128
 
     _error() { printf '[ERR][%s] %s\n' "$SCRIPT_NAME" "$*" >&2; }
     _warn() { printf '[WRN][%s] %s\n' "$SCRIPT_NAME" "$*" >&2; }
@@ -126,7 +128,10 @@ PRECONDITIONS
   retry is allowed after revalidating contents against a pre-removal inventory.
   Unchanged tracked files, ignored artifacts and regular Finder metadata can be
   removed individually. New or changed data stops recovery and retains evidence.
-  Tracked deletions are never restored. Keep durable data outside ignored paths.
+  A failed residue rmdir permits one metadata-only retry over at most
+  $CLOSE_METADATA_RECOVERY_ENTRIES remaining entries. Unknown data or changed
+  identities stop that retry. Tracked deletions are never restored.
+  Keep durable data outside ignored paths.
 
   Before start, committed attributes are checked for default and named git-crypt
   filters in the checkout selection, including cone-mode root and ancestor files.
@@ -171,7 +176,9 @@ CAVEATS
   If identity changed or recovery failed, that snapshot is retained for manual
   inspection; it cannot restore files Git already deleted. A successful close
   also removes older snapshots with matching branch, links and original directory
-  identity. Unrelated or incomplete evidence is retained. Never prune or
+  identity. If snapshot housekeeping fails after the worktree and branch are
+  verified gone, close succeeds with a warning naming the retained snapshot.
+  Unrelated or incomplete evidence is retained. Never prune or
   force-delete a partial checkout to bypass the failure.
   Workflow approval belongs to the caller; land does not ask for confirmation.
   archive requires an explicit reason and preserves ignored files and branches.
@@ -1533,6 +1540,75 @@ EOF
         done
     }
 
+    _untracked_close_metadata() {
+        local worktree="$1"
+        local relative="$2"
+        local tracked
+        case "$relative" in .DS_Store|*/.DS_Store) ;; *) return 1 ;; esac
+        _regular_finder_metadata "$worktree" "$relative" || return 1
+        tracked="$(git --literal-pathspecs -C "$worktree" ls-files -- "$relative")" || return 1
+        [ -z "$tracked" ]
+    }
+
+    _classify_close_metadata() {
+        local worktree="$1"
+        local snapshot="$2"
+        local path
+        local relative
+        local record
+        local identity
+        local expected
+        local count=0
+        local index
+        local paths=()
+        # Preorder output lets the reader stop a large remainder without first
+        # traversing it all; pipefail also refuses incomplete find results
+        if ! (
+            set -o pipefail
+            find "$worktree" -name .git -prune -print0 -o -print0 |
+                while IFS= read -r -d '' path; do
+                    count=$((count + 1))
+                    if [ "$count" -gt "$CLOSE_METADATA_RECOVERY_ENTRIES" ]; then
+                        _error "Finder metadata recovery entry limit reached: $worktree"
+                        exit 1
+                    fi
+                    printf '%s\0' "$path" || exit 1
+                done
+        ) > "$snapshot/metadata-remainder"; then
+            return 1
+        fi
+        while IFS= read -r -d '' path; do paths+=("$path"); done < "$snapshot/metadata-remainder"
+        : > "$snapshot/metadata-residue" || return 1
+        : > "$snapshot/metadata-directories" || return 1
+        # Reverse preorder so children precede parents for rmdir, while retaining
+        # the directory identities from the original classification
+        for ((index=${#paths[@]}-1; index>=0; index--)); do
+            path="${paths[$index]}"
+            relative="${path#"$worktree"/}"
+            if [ -d "$path" ] && [ ! -L "$path" ]; then
+                case "${path##*/}" in .git|.DS_Store) return 1 ;; esac
+                if [ "$path" = "$worktree" ]; then
+                    record="$snapshot/residue-dirs/identity"
+                else
+                    record="$snapshot/residue-dirs/d-${relative//\//\/d-}/identity"
+                    _close_residue_parents_match "$worktree" "$snapshot" "$path" || return 1
+                fi
+                IFS= read -r expected < "$record" || return 1
+                identity="$(_directory_identity "$path")" || return 1
+                [ "$identity" = "$expected" ] || return 1
+                printf '%s\0%s\0' "$path" "$identity" >> "$snapshot/metadata-directories" || return 1
+            elif [ "$relative" = .git ]; then
+                [ -f "$path" ] && [ ! -L "$path" ] && cmp -s "$path" "$snapshot/gitfile" || return 1
+            else
+                _close_residue_parents_match "$worktree" "$snapshot" "$path" &&
+                    _untracked_close_metadata "$worktree" "$relative" || return 1
+            fi
+            printf '%s\0' "$path" >> "$snapshot/metadata-residue" || return 1
+        done
+        mv -- "$snapshot/metadata-residue" "$snapshot/residue" &&
+            mv -- "$snapshot/metadata-directories" "$snapshot/residue-directories"
+    }
+
     _remove_close_residue() {
         local worktree="$1"
         local snapshot="$2"
@@ -1544,7 +1620,9 @@ EOF
         local -a directories=()
         local -a identities=()
 
-        _classify_close_residue "$worktree" "$snapshot" || return 1
+        if [ "${4:-}" != metadata-retry ]; then
+            _classify_close_residue "$worktree" "$snapshot" || return 1
+        fi
         while IFS= read -r -d '' path && IFS= read -r -d '' directory_identity; do
             directories+=("$path")
             identities+=("$directory_identity")
@@ -1555,14 +1633,20 @@ EOF
             [ "$path" != "$worktree" ] && [ "$relative" != .git ] || continue
             if [ ! -d "$path" ] || [ -L "$path" ]; then
                 _close_residue_parents_match "$worktree" "$snapshot" "$path" || return 1
-                _close_residue_leaf_matches "$worktree" "$snapshot" "$relative" && rm -- "$path" || return 1
+                if [ "${4:-}" = metadata-retry ]; then
+                    _untracked_close_metadata "$worktree" "$relative" || return 1
+                else
+                    _close_residue_leaf_matches "$worktree" "$snapshot" "$relative" || return 1
+                fi
+                rm -- "$path" || return 1
             fi
         done < "$snapshot/residue"
         index=0
         for path in "${directories[@]}"; do
             [ "$path" != "$worktree" ] || break
             _close_residue_parents_match "$worktree" "$snapshot" "$path" || return 1
-            [ "$(_directory_identity "$path")" = "${identities[$index]}" ] && rmdir "$path" || return 1
+            [ "$(_directory_identity "$path")" = "${identities[$index]}" ] || return 1
+            rmdir "$path" || return "$CLOSE_RESIDUE_DIRECTORY_RETRY"
             index=$((index + 1))
         done
         [ "$(_directory_identity "$worktree")" = "$identity" ] &&
@@ -1574,9 +1658,41 @@ EOF
             if [ "$(_directory_identity "$worktree")" = "$identity" ] &&
                 [ ! -e "$worktree/.git" ] && [ ! -L "$worktree/.git" ]; then
                 ln "$snapshot/gitfile" "$worktree/.git" || return 1
+                return "$CLOSE_RESIDUE_DIRECTORY_RETRY"
             fi
             return 1
         fi
+    }
+
+    _remove_close_residue_with_metadata_retry() {
+        local worktree="$1"
+        local admin="$2"
+        local snapshot="$3"
+        local identity="$4"
+        local admin_identity="$5"
+        local gitfile_identity="$6"
+        local primary_identity="$7"
+        local common_identity="$8"
+        local primary_head="$9"
+        local task_head="${10}"
+        local rc
+        if _remove_close_residue "$worktree" "$snapshot" "$identity"; then return 0; else rc=$?; fi
+        [ "$rc" -eq "$CLOSE_RESIDUE_DIRECTORY_RETRY" ] || return 1
+        # Only a failed rmdir permits this bounded metadata-only pass; do not
+        # re-inventory original contents or accept a new directory identity
+        _close_repository_matches "$WT_PRIMARY_PATH" "$primary_identity" "$WT_COMMON_DIR" "$common_identity" "$WT_INTEGRATION_REF" "$primary_head" "$WT_TASK_REF" "$task_head" &&
+            _close_registration_matches "$worktree" "$admin" "$snapshot" "$identity" "$admin_identity" "$gitfile_identity" &&
+            _classify_close_metadata "$worktree" "$snapshot" || return 1
+        _scan_worktrees "$WT_TASK_REF" && _require_unlocked_task && _verify_close_identity &&
+            _require_no_operation "$worktree" "Task worktree" &&
+            _require_no_operation "$WT_PRIMARY_PATH" "Primary worktree" &&
+            _require_clean "$WT_PRIMARY_PATH" "Primary worktree" allow-ds-store &&
+            _close_repository_matches "$WT_PRIMARY_PATH" "$primary_identity" "$WT_COMMON_DIR" "$common_identity" "$WT_INTEGRATION_REF" "$primary_head" "$WT_TASK_REF" "$task_head" &&
+            _close_registration_matches "$worktree" "$admin" "$snapshot" "$identity" "$admin_identity" "$gitfile_identity" || return 1
+        _warn "Retrying residue removal after bounded Finder metadata validation: $worktree"
+        if _remove_close_residue "$worktree" "$snapshot" "$identity" metadata-retry; then return 0; else rc=$?; fi
+        [ "$rc" -ne "$CLOSE_RESIDUE_DIRECTORY_RETRY" ] || _error "Finder metadata rmdir retry limit reached: $worktree"
+        return 1
     }
 
     _close() {
@@ -1767,7 +1883,7 @@ EOF
                                 _warn "Retrying non-forcing removal after Finder metadata sweep: $worktree"
                                 continue
                             fi
-                        elif _remove_close_residue "$worktree" "$snapshot" "$identity"; then
+                        elif _remove_close_residue_with_metadata_retry "$worktree" "$admin" "$snapshot" "$identity" "$admin_identity" "$gitfile_identity" "$primary_identity" "$common_identity" "$primary_head" "$task_head"; then
                             directory_removed=1
                             _warn "Retrying non-forcing removal after verified residue cleanup: $worktree"
                             continue
@@ -1818,15 +1934,13 @@ EOF
             if [ "$(_directory_identity "$candidate")" = "${older_identities[$snapshot_index]}" ] &&
                 _close_snapshot_matches "$candidate" "$snapshot"; then
                 rm -rf -- "$candidate" || {
-                    _error "Cannot remove older recovery snapshot: $candidate"
-                    _error "Recovery snapshot retained: $snapshot"
-                    return 1
+                    _warn "Task closed; older recovery snapshot retained: $candidate"
                 }
             else
                 _warn "Older recovery snapshot changed; retained: $candidate"
             fi
         done
-        rm -rf -- "$snapshot" || return 1
+        rm -rf -- "$snapshot" || _warn "Task closed; recovery snapshot retained: $snapshot"
         if [ "$WT_PARENT_OWNED" -eq 1 ]; then
             rm -f -- "$marker"
             if ! rmdir "$parent" 2>/dev/null; then

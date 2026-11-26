@@ -1021,6 +1021,184 @@ test_close_recovery_rechecks_identity_heads_locks_and_inspection() {
     done
 }
 
+inject_late_close_rmdir() {
+    export WT_LATE_CLOSE_ROOT="$1"
+    export WT_LATE_CLOSE_MODE="$2"
+    export WT_LATE_CLOSE_PRIMARY="${3:-}"
+    cat > "$SHIM_DIR/rmdir" <<'SHIM'
+#!/bin/bash
+if [ "$1" = "$WT_LATE_CLOSE_ROOT/nested space/deeper" ]; then
+    printf 'attempt\n' >> "$TEST_DIR/late-rmdir.calls"
+    if [ ! -f "$TEST_DIR/late-injected" ] || [ "$WT_LATE_CLOSE_MODE" = repeated ]; then
+        : > "$TEST_DIR/late-injected"
+        case "$WT_LATE_CLOSE_MODE" in
+            unknown) printf 'keep\n' > "$1/notes.txt" ;;
+            symlink) ln -s "$TEST_DIR/keep" "$1/.DS_Store" ;;
+            special) mkfifo "$1/.DS_Store" ;;
+            replaced-directory)
+                mv "$1" "$TEST_DIR/original-directory"
+                mkdir "$1"
+                printf 'keep\n' > "$1/.DS_Store" ;;
+            budget)
+                for ((i=0; i<500; i++)); do mkdir "$1/extra-$i"; done ;;
+            *) printf 'late metadata\n' > "$1/.DS_Store" ;;
+        esac
+        case "$WT_LATE_CLOSE_MODE" in
+            index) printf 'changed index\n' >> "$WT_REMOVE_ADMIN/index" ;;
+            lock) : > "$WT_REMOVE_ADMIN/locked" ;;
+            operation) : > "$WT_REMOVE_ADMIN/MERGE_HEAD" ;;
+            head) "$WT_REAL_GIT" -C "$WT_LATE_CLOSE_ROOT" symbolic-ref HEAD refs/heads/main ;;
+            ref) "$WT_REAL_GIT" -C "$WT_LATE_CLOSE_ROOT" update-ref refs/heads/task/ref HEAD~1 ;;
+            primary-head) "$WT_REAL_GIT" -C "$WT_LATE_CLOSE_PRIMARY" commit --allow-empty -qm concurrent ;;
+            primary-operation) : > "$WT_LATE_CLOSE_PRIMARY/.git/MERGE_HEAD" ;;
+            gitfile)
+                mv "$WT_LATE_CLOSE_ROOT/.git" "$TEST_DIR/original-gitfile"
+                cp "$TEST_DIR/original-gitfile" "$WT_LATE_CLOSE_ROOT/.git" ;;
+        esac
+    fi
+fi
+exec /bin/rmdir "$@"
+SHIM
+    chmod +x "$SHIM_DIR/rmdir"
+    if [ "$2" = find-failure ]; then
+        cat > "$SHIM_DIR/find" <<'SHIM'
+#!/bin/bash
+/usr/bin/find "$@" || exit $?
+[ ! -f "$TEST_DIR/late-injected" ] || exit 1
+SHIM
+        chmod +x "$SHIM_DIR/find"
+    fi
+}
+
+test_close_retries_a_late_nested_metadata_rmdir_once() {
+    local repo; repo="$(init_repo)"
+    local worktree; worktree="$(start_task "$repo" task/late-rmdir)" || { fixture_setup_failed; return 1; }
+    inject_finder_race residue
+    inject_late_close_rmdir "$worktree" metadata
+    run_wt_from "$repo" close task/late-rmdir
+    assert_rc "metadata arriving during residue rmdir is recovered" 0
+    assert_path_absent "late nested metadata checkout is removed" "$worktree"
+    assert_path_absent "late nested metadata administration is removed" "$WT_REMOVE_ADMIN"
+    assert_eq "late directory gets one retry" "$(wc -l < "$TEST_DIR/late-rmdir.calls" | tr -d ' ')" 2
+    git -C "$repo" show-ref --verify --quiet refs/heads/task/late-rmdir
+    assert_eq "successful recovery removes task branch" "$?" 1
+}
+
+test_close_late_metadata_retry_preserves_uncertainty_and_stops() {
+    local mode
+    for mode in unknown symlink special replaced-directory tracked index lock operation head ref primary-head primary-operation gitfile find-failure budget repeated; do
+        local repo; repo="$(init_repo "$TEST_DIR/$mode")"
+        if [ "$mode" = tracked ]; then
+            commit_path "$repo" 'nested space/deeper/.DS_Store' 'Finder metadata' metadata
+        elif [ "$mode" = ref ]; then
+            git -C "$repo" commit --allow-empty -qm 'additional base'
+        fi
+        local worktree; worktree="$(start_task "$repo" "task/$mode")" || { fixture_setup_failed; return 1; }
+        inject_finder_race residue
+        inject_late_close_rmdir "$worktree" "$mode" "$repo"
+        run_wt_from "$repo" close "task/$mode"
+        assert_rc "$mode stops bounded metadata recovery" 1
+        assert_dir_exists "$mode keeps checkout remainder" "$worktree"
+        assert_dir_exists "$mode keeps registration" "$WT_REMOVE_ADMIN"
+        assert_stderr_contains "$mode retains evidence" 'Recovery snapshot retained'
+        git -C "$repo" show-ref --verify --quiet "refs/heads/task/$mode"
+        assert_eq "$mode keeps branch" "$?" 0
+        case "$mode" in
+            unknown) assert_eq "new user data survives" "$(cat "$worktree/nested space/deeper/notes.txt")" keep ;;
+            symlink) assert_eq "metadata symlink survives" "$(readlink "$worktree/nested space/deeper/.DS_Store")" "$TEST_DIR/keep" ;;
+            special)
+                if [ -p "$worktree/nested space/deeper/.DS_Store" ]; then
+                    assert_eq "special metadata survives" yes yes
+                else
+                    assert_eq "special metadata survives" no yes
+                fi ;;
+            replaced-directory) assert_eq "replacement contents survive" "$(cat "$worktree/nested space/deeper/.DS_Store")" keep ;;
+            tracked) assert_eq "tracked metadata change survives" "$(cat "$worktree/nested space/deeper/.DS_Store")" 'late metadata' ;;
+            budget) assert_stderr_contains "large remainder reaches its work budget" 'metadata recovery entry limit' ;;
+        esac
+        local attempts=1
+        [ "$mode" != repeated ] || attempts=2
+        assert_eq "$mode does not retry indefinitely" "$(wc -l < "$TEST_DIR/late-rmdir.calls" | tr -d ' ')" "$attempts"
+        rm "$SHIM_DIR/git" "$SHIM_DIR/rmdir" "$TEST_DIR/race-injected" "$TEST_DIR/remove.calls" "$TEST_DIR/late-injected" "$TEST_DIR/late-rmdir.calls"
+        [ ! -f "$SHIM_DIR/find" ] || rm "$SHIM_DIR/find"
+    done
+}
+
+test_close_success_keeps_the_existing_batched_inventory() {
+    local repo; repo="$(init_repo)"
+    local worktree; worktree="$(start_task "$repo" task/normal)" || { fixture_setup_failed; return 1; }
+    mkdir -p "$worktree/ignored/node_modules/pkg"
+    local index
+    for ((index=0; index<200; index++)); do
+        printf 'generated\n' > "$worktree/ignored/node_modules/pkg/file-$index.js"
+    done
+    export WT_NORMAL_REAL_GIT
+    WT_NORMAL_REAL_GIT="$(command -v git)"
+    cat > "$SHIM_DIR/git" <<'SHIM'
+#!/bin/bash
+if [ "$1" = hash-object ]; then printf '%s\n' "$*" >> "$TEST_DIR/hash.calls"; fi
+exec "$WT_NORMAL_REAL_GIT" "$@"
+SHIM
+    cat > "$SHIM_DIR/find" <<'SHIM'
+#!/bin/bash
+printf 'find\n' >> "$TEST_DIR/find.calls"
+exec /usr/bin/find "$@"
+SHIM
+    chmod +x "$SHIM_DIR/git" "$SHIM_DIR/find"
+    run_wt_from "$repo" close task/normal
+    assert_rc "ordinary close succeeds" 0
+    assert_eq "normal close inventories contents only once" "$(wc -l < "$TEST_DIR/find.calls" | tr -d ' ')" 1
+    assert_eq "normal close keeps one batched hash operation" "$(cat "$TEST_DIR/hash.calls")" 'hash-object --no-filters --stdin-paths'
+    assert_stderr_not_contains "ordinary close does not enter metadata retry" 'bounded Finder metadata validation'
+}
+
+test_close_warns_when_only_snapshot_housekeeping_fails() {
+    local kind
+    for kind in older current; do
+        local repo; repo="$(init_repo "$TEST_DIR/$kind")"
+        repo="$(cd "$repo" && pwd -P)"
+        local worktree; worktree="$(start_task "$repo" task/housekeeping)" || { fixture_setup_failed; return 1; }
+        export WT_HOUSEKEEPING_TARGET=current
+        if [ "$kind" = older ]; then
+            inject_remove_failure registered
+            run_wt_from "$repo" close task/housekeeping
+            assert_rc "initial refusal creates older evidence" 1
+            local snapshots=("$repo"/.git/wt-close.*)
+            WT_HOUSEKEEPING_TARGET="${snapshots[0]}"
+            rm "$SHIM_DIR/git"
+        fi
+        cat > "$SHIM_DIR/rm" <<'SHIM'
+#!/bin/bash
+for arg in "$@"; do
+    case "$arg" in
+        */.git/wt-close.*)
+            if [ "$WT_HOUSEKEEPING_TARGET" = current ] || [ "$arg" = "$WT_HOUSEKEEPING_TARGET" ]; then
+                printf '%s\n' "$arg" >> "$TEST_DIR/housekeeping.calls"
+                /bin/rm -f -- "$arg/hashes"
+                printf 'keep unknown contents\n' > "$arg/notes.txt"
+                printf '%s\n' "$arg" > "$TEST_DIR/retained-snapshot"
+                exit 1
+            fi ;;
+    esac
+done
+exec /bin/rm "$@"
+SHIM
+        chmod +x "$SHIM_DIR/rm"
+        run_wt_from "$repo" close task/housekeeping
+        assert_rc "$kind snapshot failure does not undo verified close" 0
+        assert_path_absent "$kind housekeeping failure leaves no checkout" "$worktree"
+        git -C "$repo" show-ref --verify --quiet refs/heads/task/housekeeping
+        assert_eq "$kind housekeeping failure leaves no task branch" "$?" 1
+        assert_eq "$kind close still returns primary" "$(get_stdout)" "$repo"
+        assert_stderr_contains "$kind retention is a warning" '[WRN]'
+        assert_stderr_contains "$kind retained snapshot is reported" 'snapshot retained'
+        local retained; retained="$(cat "$TEST_DIR/retained-snapshot")"
+        assert_eq "$kind unknown snapshot data is preserved" "$(cat "$retained/notes.txt")" 'keep unknown contents'
+        assert_eq "$kind snapshot removal is not retried" "$(wc -l < "$TEST_DIR/housekeeping.calls" | tr -d ' ')" 1
+        rm "$SHIM_DIR/rm" "$TEST_DIR/retained-snapshot" "$TEST_DIR/housekeeping.calls"
+    done
+}
+
 test_close_preserves_arrivals_during_final_residue_rmdir() {
     local mode
     for mode in metadata unknown replacement-link replacement-directory; do
