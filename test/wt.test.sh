@@ -974,6 +974,13 @@ if [ "$1" = worktree ] && [ "$2" = remove ]; then
         staged-residue) printf 'staged user data\n' > "$worktree/staged.txt"; "$WT_REAL_GIT" -C "$worktree" add staged.txt ;;
         unknown) printf 'new user data\n' > "$worktree/notes.txt" ;;
         ignored-unknown) printf 'generated or user data\n' > "$worktree/ignored/notes.txt" ;;
+        mutable-rule)
+            printf '!keep.log\n' > "$worktree/nested/.gitignore"
+            printf 'late output\n' > "$worktree/nested/keep.log" ;;
+        nested-ignored|negated)
+            rm "$worktree/nested/.gitignore"
+            if [ "$WT_FINDER_RACE" = negated ]; then name=keep.log; else name=generated.log; fi
+            printf 'late output\n' > "$worktree/nested/$name" ;;
         partial-admin) rm "$WT_REMOVE_ADMIN/index" ;;
         retained-admin|staged-residue) ;;
         *) rm -rf "$WT_REMOVE_ADMIN"; rm "$worktree/.git" ;;
@@ -1124,7 +1131,7 @@ test_close_late_metadata_retry_preserves_uncertainty_and_stops() {
     done
 }
 
-test_close_success_keeps_the_existing_batched_inventory() {
+test_close_success_skips_ignored_inventory() {
     local repo; repo="$(init_repo)"
     local worktree; worktree="$(start_task "$repo" task/normal)" || { fixture_setup_failed; return 1; }
     mkdir -p "$worktree/ignored/node_modules/pkg"
@@ -1136,7 +1143,13 @@ test_close_success_keeps_the_existing_batched_inventory() {
     WT_NORMAL_REAL_GIT="$(command -v git)"
     cat > "$SHIM_DIR/git" <<'SHIM'
 #!/bin/bash
-if [ "$1" = hash-object ]; then printf '%s\n' "$*" >> "$TEST_DIR/hash.calls"; fi
+if [ "$1" = hash-object ]; then
+    printf '%s\n' "$*" >> "$TEST_DIR/hash.calls"
+    if [ "${3:-}" = --stdin-paths ]; then
+        /bin/cat > "$TEST_DIR/hash.paths"
+        exec "$WT_NORMAL_REAL_GIT" "$@" < "$TEST_DIR/hash.paths"
+    fi
+fi
 exec "$WT_NORMAL_REAL_GIT" "$@"
 SHIM
     cat > "$SHIM_DIR/find" <<'SHIM'
@@ -1144,10 +1157,22 @@ SHIM
 printf 'find\n' >> "$TEST_DIR/find.calls"
 exec /usr/bin/find "$@"
 SHIM
-    chmod +x "$SHIM_DIR/git" "$SHIM_DIR/find"
+    export WT_NORMAL_REAL_STAT
+    WT_NORMAL_REAL_STAT="$(command -v stat)"
+    cat > "$SHIM_DIR/stat" <<'SHIM'
+#!/bin/bash
+for arg in "$@"; do
+    case "$arg" in *node_modules*) printf 'ignored file stat\n' >> "$TEST_DIR/ignored-stat.calls"; exit 1 ;; esac
+done
+exec "$WT_NORMAL_REAL_STAT" "$@"
+SHIM
+    chmod +x "$SHIM_DIR/git" "$SHIM_DIR/find" "$SHIM_DIR/stat"
     run_wt_from "$repo" close task/normal
     assert_rc "ordinary close succeeds" 0
-    assert_eq "normal close inventories contents only once" "$(wc -l < "$TEST_DIR/find.calls" | tr -d ' ')" 1
+    assert_path_absent "normal inventory does not stat ignored dependencies" "$TEST_DIR/ignored-stat.calls"
+    assert_path_absent "normal inventory does not walk ignored dependencies" "$TEST_DIR/find.calls"
+    assert_not_contains "ignored dependencies never enter hash input" "$(cat "$TEST_DIR/hash.paths")" 'node_modules'
+    assert_contains "tracked files still enter hash input" "$(cat "$TEST_DIR/hash.paths")" 'base.txt'
     assert_eq "normal close keeps one batched hash operation" "$(cat "$TEST_DIR/hash.calls")" 'hash-object --no-filters --stdin-paths'
     assert_stderr_not_contains "ordinary close does not enter metadata retry" 'bounded Finder metadata validation'
 }
@@ -1277,18 +1302,22 @@ test_close_finishes_only_finder_residue_after_git_deletes_tracked_files() {
     done
 }
 
-test_close_recovers_unchanged_tracked_and_ignored_artifact_residue() {
+test_close_recovers_tracked_and_disposable_ignored_residue() {
     local mode
-    for mode in partial-tracked artifacts; do
+    for mode in partial-tracked artifacts changed-artifact new-ignored changed-dependency-link ignored-unknown replaced-parent; do
         local repo; repo="$(init_repo "$TEST_DIR/$mode")"
         local worktree; worktree="$(start_task "$repo" "task/$mode")" || { fixture_setup_failed; return 1; }
         mkdir -p "$worktree/ignored/node_modules/pkg" "$worktree/ignored/node_modules/.bin" "$worktree/ignored/build"
         printf 'dependency\n' > "$worktree/ignored/node_modules/pkg/index.js"
         printf 'generated\n' > "$worktree/ignored/build/output.js"
+        printf '!keep.log\n' > "$worktree/ignored/node_modules/pkg/.gitignore"
         printf 'odd filename\n' > "$worktree/ignored/build/quote\" slash\\ tab"$'\t newline\n'".js"
         ln -s ../pkg/index.js "$worktree/ignored/node_modules/.bin/tool"
+        printf 'external data\n' > "$TEST_DIR/keep"
+        ln -s pkg/index.js "$worktree/ignored/node_modules/tool"
         inject_finder_race "$mode"
         run_wt_from "$repo" close "task/$mode"
+        assert_eq "$mode preserves external symlink target" "$(cat "$TEST_DIR/keep")" 'external data'
         assert_rc "$mode recovers without manual artifact deletion" 0
         assert_path_absent "$mode removes the disposable tree" "$worktree"
         assert_path_absent "$mode removes registration" "$WT_REMOVE_ADMIN"
@@ -1335,7 +1364,7 @@ HOOK
 
 test_close_preserves_changed_or_new_residue_after_partial_removal() {
     local mode
-    for mode in changed-artifact changed-source new-ignored staged-residue replaced-parent changed-dependency-link; do
+    for mode in changed-source staged-residue; do
         local repo; repo="$(init_repo "$TEST_DIR/$mode")"
         local worktree; worktree="$(start_task "$repo" "task/$mode")" || { fixture_setup_failed; return 1; }
         mkdir -p "$worktree/ignored/node_modules/pkg"
@@ -1352,12 +1381,59 @@ test_close_preserves_changed_or_new_residue_after_partial_removal() {
         assert_eq "$mode keeps branch" "$?" 0
         assert_stderr_contains "$mode retains recovery evidence" 'Recovery snapshot retained'
         case "$mode" in
-            changed-artifact) assert_eq "changed ignored contents survive" "$(cat "$worktree/ignored/node_modules/pkg/index.js")" 'changed dependency' ;;
             changed-source) assert_eq "changed tracked contents survive" "$(cat "$worktree/.gitignore")" 'concurrent source edit' ;;
-            new-ignored) assert_eq "new ignored contents survive" "$(cat "$worktree/ignored/new.txt")" 'new ignored user data' ;;
-            changed-dependency-link) assert_eq "changed dependency target survives" "$(readlink "$worktree/ignored/node_modules/tool")" "$TEST_DIR/keep" ;;
             staged-residue) assert_eq "staged contents survive" "$(git -C "$worktree" show :staged.txt)" 'staged user data' ;;
         esac
+        rm "$SHIM_DIR/git" "$TEST_DIR/race-injected" "$TEST_DIR/remove.calls"
+    done
+}
+
+test_close_preserves_changed_tracked_files_under_ignored_directory() {
+    local repo; repo="$(init_repo)"
+    mkdir -p "$repo/ignored/node_modules/pkg"
+    printf 'tracked dependency\n' > "$repo/ignored/node_modules/pkg/index.js"
+    git -C "$repo" add -f -- ignored/node_modules/pkg/index.js
+    git -C "$repo" commit -qm 'Track dependency fixture' -- ignored/node_modules/pkg/index.js
+    local worktree; worktree="$(start_task "$repo" task/tracked-ignored)" || { fixture_setup_failed; return 1; }
+    inject_finder_race changed-artifact
+    run_wt_from "$repo" close task/tracked-ignored
+    assert_rc "changed tracked ignored file refuses recovery" 1
+    assert_eq "tracked ignored edit survives" "$(cat "$worktree/ignored/node_modules/pkg/index.js")" 'changed dependency'
+    assert_stderr_contains "tracked ignored edit retains evidence" 'Recovery snapshot retained'
+}
+
+test_close_uses_saved_nested_ignore_rules_after_partial_removal() {
+    local mode
+    for mode in nested-ignored negated ignored-rule mutable-rule new-rule; do
+        local repo; repo="$(init_repo "$TEST_DIR/$mode")"
+        commit_path "$repo" .gitignore $'ignored/\n*.log' 'Ignore generated logs'
+        if [ "$mode" = ignored-rule ] || [ "$mode" = mutable-rule ] || [ "$mode" = new-rule ]; then
+            commit_path "$repo" .gitignore $'ignored/\n*.log\n.gitignore' 'Ignore rule fixture'
+            mkdir -p "$repo/nested"
+        else
+            commit_path "$repo" nested/.gitignore '!keep.log' 'Keep selected logs'
+        fi
+        local worktree; worktree="$(start_task "$repo" "task/$mode")" || { fixture_setup_failed; return 1; }
+        local race="$mode"
+        if [ "$mode" = ignored-rule ] || [ "$mode" = mutable-rule ] || [ "$mode" = new-rule ]; then
+            mkdir -p "$worktree/nested"
+            if [ "$mode" = mutable-rule ] || [ "$mode" = new-rule ]; then
+                [ "$mode" != mutable-rule ] || : > "$worktree/nested/.gitignore"
+                race=mutable-rule
+            else
+                printf '!keep.log\n' > "$worktree/nested/.gitignore"
+                race=negated
+            fi
+        fi
+        inject_finder_race "$race"
+        run_wt_from "$repo" close "task/$mode"
+        if [ "$mode" = nested-ignored ]; then
+            assert_rc "saved rules classify newly created ignored logs" 0
+            assert_path_absent "ignored log remainder is removed" "$worktree"
+        else
+            assert_rc "saved nested negation protects new non-ignored file" 1
+            assert_eq "non-ignored log survives" "$(cat "$worktree/nested/keep.log")" 'late output'
+        fi
         rm "$SHIM_DIR/git" "$TEST_DIR/race-injected" "$TEST_DIR/remove.calls"
     done
 }
@@ -1376,7 +1452,7 @@ test_close_bounds_repeated_finder_failure() {
 
 test_close_does_not_restore_partial_tracked_deletions_or_remove_unknown_residue() {
     local mode
-    for mode in unknown ignored-unknown partial-admin; do
+    for mode in unknown partial-admin; do
         local repo; repo="$(init_repo "$TEST_DIR/$mode")"
         local worktree; worktree="$(start_task "$repo" "task/$mode")" || { fixture_setup_failed; return 1; }
         inject_finder_race "$mode"
@@ -1387,7 +1463,6 @@ test_close_does_not_restore_partial_tracked_deletions_or_remove_unknown_residue(
         assert_eq "$mode does not retry" "$(wc -l < "$TEST_DIR/remove.calls" | tr -d ' ')" 1
         case "$mode" in
             unknown) assert_eq "unknown user data remains" "$(cat "$worktree/notes.txt")" 'new user data' ;;
-            ignored-unknown) assert_file_exists "ignored unknown residue remains" "$worktree/ignored/notes.txt" ;;
             partial-admin) assert_stderr_contains "partial registration retains snapshot" "Recovery snapshot retained" ;;
         esac
         rm "$SHIM_DIR/git" "$TEST_DIR/race-injected" "$TEST_DIR/remove.calls"

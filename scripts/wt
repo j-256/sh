@@ -125,9 +125,12 @@ PRECONDITIONS
   cleanup. Symlinks and directories named .DS_Store refuse cleanup.
   Failed removal retains the task branch and restores a lost registration only
   when the directory, branch, and Git-link identity are unchanged. One non-forcing
-  retry is allowed after revalidating contents against a pre-removal inventory.
-  Unchanged tracked files, ignored artifacts and regular Finder metadata can be
-  removed individually. New or changed data stops recovery and retains evidence.
+  retry is allowed after revalidating tracked and non-ignored contents against
+  a pre-removal inventory. Ignored artifacts are not inventoried or hashed and
+  may be discarded even when changed or newly created. Unchanged tracked files,
+  ignored artifacts and regular Finder metadata can be removed individually.
+  New non-ignored data or changed inventoried contents stops recovery and
+  retains evidence.
   A failed residue rmdir permits one metadata-only retry over at most
   $CLOSE_METADATA_RECOVERY_ENTRIES remaining entries. Unknown data or changed
   identities stop that retry. Tracked deletions are never restored.
@@ -1406,12 +1409,50 @@ EOF
         local quoted
         local target
         local entries
+        local directory
+        local record
         local link_index=0
         # Preserve native Git submodule refusal; never recover by deleting gitlinks
         entries="$(git -C "$worktree" ls-files --stage)" || return 1
         case "$entries" in 160000*|*$'\n'160000*) : > "$snapshot/no-content-recovery" ;; esac
-        mkdir "$snapshot/files" || return 1
-        find "$worktree" -name .git -prune -o -print0 > "$snapshot/before" || return 1
+        mkdir "$snapshot/files" "$snapshot/ignore-rules" "$snapshot/seen-directories" || return 1
+        # Git prunes ignored trees but still lists tracked paths matching ignore rules
+        git -C "$worktree" ls-files --cached --others --exclude-standard -z > "$snapshot/protected-paths" || return 1
+        # Ignore control files remain protected even when their own names are ignored
+        git -C "$worktree" ls-files --others --ignored --exclude-standard --directory -z > "$snapshot/ignored-paths" || return 1
+        while IFS= read -r -d '' relative; do
+            case "$relative" in .gitignore|*/.gitignore)
+                path="$worktree/$relative"
+                if [ -f "$path" ] && [ ! -L "$path" ]; then
+                    printf '%s\0' "$relative" >> "$snapshot/protected-paths" || return 1
+                fi ;;
+            esac
+        done < "$snapshot/ignored-paths"
+        printf '%s\0' "$worktree" > "$snapshot/before" || return 1
+        while IFS= read -r -d '' relative; do
+            path="$worktree/$relative"
+            # Sparse checkouts can have tracked paths absent from the working tree
+            [ -e "$path" ] || [ -L "$path" ] || continue
+            printf '%s\0' "$path" >> "$snapshot/before" || return 1
+            directory="${relative%/*}"
+            [ "$directory" != "$relative" ] || directory=.
+            while [ "$directory" != . ]; do
+                record="$snapshot/seen-directories/d-${directory//\//\/d-}/identity"
+                [ ! -f "$record" ] || break
+                mkdir -p "${record%/*}" || return 1
+                : > "$record" || return 1
+                printf '%s\0' "$worktree/$directory" >> "$snapshot/before" || return 1
+                if [ "$directory" = "${directory%/*}" ]; then directory=.; else directory="${directory%/*}"; fi
+            done
+            case "$relative" in .gitignore|*/.gitignore)
+                if [ -f "$path" ] && [ ! -L "$path" ]; then
+                    directory="${relative%/*}"
+                    [ "$directory" != "$relative" ] || directory=.
+                    mkdir -p "$snapshot/ignore-rules/$directory" || return 1
+                    cp -P "$path" "$snapshot/ignore-rules/$relative" || return 1
+                fi ;;
+            esac
+        done < "$snapshot/protected-paths"
         # Both stat variants emit one identity per argument, without printing filenames
         if stat -c '%d:%i:%f' "$worktree" >/dev/null 2>&1; then
             xargs -0 stat -c '%d:%i:%f' -- < "$snapshot/before" > "$snapshot/identities" || return 1
@@ -1466,13 +1507,27 @@ EOF
         local snapshot="$2"
         local relative="$3"
         local tracked
+        local directory
         case "$relative" in .DS_Store|*/.DS_Store)
             _regular_finder_metadata "$worktree" "$relative" || return 1
             tracked="$(git --literal-pathspecs -C "$worktree" ls-files -- "$relative")" || return 1
             [ -n "$tracked" ] || return 0 ;;
         esac
-        [ -f "$snapshot/files/$relative" ] &&
+        if [ -f "$snapshot/files/$relative" ]; then
+            case "$relative" in .gitignore|*/.gitignore)
+                [ ! -f "$snapshot/ignore-rules/$relative" ] || cmp -s "$worktree/$relative" "$snapshot/ignore-rules/$relative" || return 1 ;;
+            esac
             [ "$(_close_content_fingerprint "$worktree/$relative")" = "$(cat "$snapshot/files/$relative")" ]
+        else
+            case "$relative" in .gitignore|*/.gitignore)
+                # New rules outside excluded trees could protect other new data
+                directory="${relative%/*}"
+                [ "$directory" != "$relative" ] || return 1
+                git -C "$worktree" --work-tree="$snapshot/ignore-rules" check-ignore -q -- "$directory/" || return 1 ;;
+            esac
+            # Use saved worktree rules even after Git has deleted the original files
+            git -C "$worktree" --work-tree="$snapshot/ignore-rules" check-ignore -q -- "$relative"
+        fi
     }
 
     _close_original_directories_match() {
