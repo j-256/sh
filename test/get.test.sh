@@ -33,6 +33,10 @@ test_help_names_skill_short() {
     run_script -h
     assert_stdout_contains "help names -s short" "-s, --skill"
     assert_stdout_contains "help documents SKILL_DIR" "SKILL_DIR"
+    assert_stdout_contains "help names OpenCode" ".config/opencode"
+    assert_stdout_contains "help names shared skills" ".agents"
+    assert_stdout_contains "help documents XDG configuration" "XDG_CONFIG_HOME"
+    assert_stdout_contains "help documents custom OpenCode configuration" "OPENCODE_CONFIG_DIR"
 }
 
 test_help_exit_status_documents_argument_conflicts() {
@@ -570,26 +574,33 @@ test_path_warning_trailing_slash_does_not_fire() {
 
 # --- --skill mode ---
 
-# Runs --skill with a SKILL_DIR override and a shimmed skill URL. HOME is
-# redirected too so a real ~/.claude on the machine running the suite can never
-# be a target, even if a code path stopped honoring SKILL_DIR
+# Isolate both HOME and any config overrides from the real harnesses
 run_skill() {
     local skill_dir="$1"
     shift
-    env TEST_DIR="$TEST_DIR" PATH="$SHIM_DIR:/usr/bin:/bin" \
+    env -i TEST_DIR="$TEST_DIR" PATH="$SHIM_DIR:/usr/bin:/bin" \
         HOME="$TEST_DIR/home" SKILL_DIR="$skill_dir" \
         _GET_TEST_SKILL_URL="https://example.invalid/skills/toolio/SKILL.md" \
         /bin/bash "$UNDER_TEST" "$@" >"$TEST_DIR/stdout" 2>"$TEST_DIR/stderr"
     printf '%s\n' "$?" > "$TEST_DIR/rc"
 }
 
+run_auto_skill() {
+    env -i TEST_DIR="$TEST_DIR" PATH="$SHIM_DIR:/usr/bin:/bin" HOME="$TEST_DIR/home" \
+        _GET_TEST_SKILL_URL="https://example.invalid/skills/toolio/SKILL.md" "$@" \
+        /bin/bash "$UNDER_TEST" --skill >"$TEST_DIR/stdout" 2>"$TEST_DIR/stderr"
+    printf '%s\n' "$?" > "$TEST_DIR/rc"
+}
+
 test_skill_installs_to_skill_dir() {
-    local root="$TEST_DIR/skills"
+    local root="$TEST_DIR/my skills"
+    mkdir -p "$TEST_DIR/home/.config/opencode" "$TEST_DIR/home/.agents"
     run_skill "$root" --skill
     assert_rc "--skill exits 0" 0
     assert_file_exists "SKILL.md installed" "$root/toolio/SKILL.md"
     assert_stdout_contains "stdout reports installed" "installed: toolio"
     assert_stdout_contains "summary counts one location" "1 skill location"
+    assert_eq "override skips detection" "$(find "$TEST_DIR/home" -name SKILL.md)" ""
 }
 
 test_skill_short_flag() {
@@ -639,30 +650,22 @@ test_skill_creates_missing_root() {
 }
 
 test_skill_fetch_failure_exits_one() {
-    env TEST_DIR="$TEST_DIR" PATH="$SHIM_DIR:/usr/bin:/bin" \
-        HOME="$TEST_DIR/home" SKILL_DIR="$TEST_DIR/skills" \
-        _GET_TEST_SKILL_URL="https://example.invalid/FAIL-SKILL" \
-        /bin/bash "$UNDER_TEST" --skill >"$TEST_DIR/stdout" 2>"$TEST_DIR/stderr"
-    printf '%s\n' "$?" > "$TEST_DIR/rc"
+    mkdir -p "$TEST_DIR/home/.claude" "$TEST_DIR/home/.config/opencode"
+    run_auto_skill _GET_TEST_SKILL_URL="https://example.invalid/FAIL-SKILL"
     assert_rc "skill fetch failure exits 1" 1
     assert_stdout_contains "stdout reports failure" "failed: toolio"
+    assert_stdout_contains "failed fetch covers all locations" "2 failed"
+    assert_eq "only one failed fetch" "$(grep -c '/FAIL-SKILL$' "$TEST_DIR/curl.args")" 1
 }
 
 test_skill_rejects_invalid_payload() {
     # A 200 carrying something that isn't a skill (error page, wrong file) must
     # not be written: get validates the frontmatter, not just the status
-    env TEST_DIR="$TEST_DIR" PATH="$SHIM_DIR:/usr/bin:/bin" \
-        HOME="$TEST_DIR/home" SKILL_DIR="$TEST_DIR/skills" \
-        _GET_TEST_SKILL_URL="https://example.invalid/BOGUS-SKILL" \
-        /bin/bash "$UNDER_TEST" --skill >"$TEST_DIR/stdout" 2>"$TEST_DIR/stderr"
-    printf '%s\n' "$?" > "$TEST_DIR/rc"
+    mkdir -p "$TEST_DIR/home/.agents" "$TEST_DIR/home/.config/opencode"
+    run_auto_skill _GET_TEST_SKILL_URL="https://example.invalid/BOGUS-SKILL"
     assert_rc "invalid payload exits 1" 1
     assert_stdout_contains "stdout reports invalid content" "invalid content"
-    if [ -e "$TEST_DIR/skills/toolio/SKILL.md" ]; then
-        _fail "invalid payload was written to disk"
-    else
-        _ok "invalid payload not written"
-    fi
+    assert_eq "invalid payload creates no skills directories" "$(find "$TEST_DIR/home" -name skills)" ""
 }
 
 test_skill_with_names_errors() {
@@ -678,42 +681,82 @@ test_skill_with_all_errors() {
 }
 
 test_skill_no_root_found_exits_two() {
-    # No SKILL_DIR and a HOME with neither harness dir present
-    mkdir -p "$TEST_DIR/empty-home"
-    env TEST_DIR="$TEST_DIR" PATH="$SHIM_DIR:/usr/bin:/bin" \
-        HOME="$TEST_DIR/empty-home" \
-        _GET_TEST_SKILL_URL="https://example.invalid/skills/toolio/SKILL.md" \
-        /bin/bash "$UNDER_TEST" --skill >"$TEST_DIR/stdout" 2>"$TEST_DIR/stderr"
-    printf '%s\n' "$?" > "$TEST_DIR/rc"
+    mkdir -p "$TEST_DIR/home/.config"
+    run_auto_skill
     assert_rc "no skill root exits 2" 2
     assert_stderr_contains "stderr names SKILL_DIR" "SKILL_DIR"
+    assert_eq "no download without a target" "$(find "$TEST_DIR" -name curl.args)" ""
 }
 
 test_skill_detects_each_harness_root() {
-    # Both harness config dirs present (skills/ subdir absent) -- each gets the
-    # payload, and the summary pluralizes
-    local home="$TEST_DIR/dual-home"
-    mkdir -p "$home/.claude" "$home/.codex"
-    env TEST_DIR="$TEST_DIR" PATH="$SHIM_DIR:/usr/bin:/bin" \
-        HOME="$home" \
-        _GET_TEST_SKILL_URL="https://example.invalid/skills/toolio/SKILL.md" \
-        /bin/bash "$UNDER_TEST" --skill >"$TEST_DIR/stdout" 2>"$TEST_DIR/stderr"
-    printf '%s\n' "$?" > "$TEST_DIR/rc"
-    assert_rc "dual-harness install exits 0" 0
-    assert_file_exists "claude root installed" "$home/.claude/skills/toolio/SKILL.md"
-    assert_file_exists "codex root installed" "$home/.codex/skills/toolio/SKILL.md"
-    assert_stdout_contains "summary counts two locations" "2 skill locations"
+    local configs=(.claude .codex .config/opencode .agents .gemini .copilot .cursor .kiro .factory .pi/agent)
+    local config
+    for config in "${configs[@]}"; do
+        mkdir -p "$TEST_DIR/home/$config"
+    done
+    run_auto_skill
+    assert_rc "multi-harness install exits 0" 0
+    for config in "${configs[@]}"; do
+        assert_file_exists "$config installed" "$TEST_DIR/home/$config/skills/toolio/SKILL.md"
+    done
+    assert_stdout_contains "counts all locations" "${#configs[@]} skill locations: ${#configs[@]} installed"
+    assert_eq "one skill download" "$(grep -c '/SKILL.md$' "$TEST_DIR/curl.args")" 1
+    run_auto_skill
+    assert_rc "multi-harness rerun exits 0" 0
+    assert_stdout_contains "rerun leaves all copies alone" "${#configs[@]} up to date"
+}
+
+test_skill_opencode_config_precedence() {
+    local home="$TEST_DIR/home"
+    local xdg="$TEST_DIR/config [one]"
+    local custom="$TEST_DIR/custom config"
+    mkdir -p "$home/.config/opencode" "$home/.opencode" "$xdg/opencode" "$custom"
+    run_auto_skill XDG_CONFIG_HOME="$xdg" OPENCODE_CONFIG_DIR="$custom"
+    assert_rc "custom OpenCode install exits 0" 0
+    assert_file_exists "custom directory wins" "$custom/skills/toolio/SKILL.md"
+    assert_stdout_contains "one OpenCode destination" "1 skill location"
+    run_auto_skill XDG_CONFIG_HOME="$xdg"
+    assert_file_exists "XDG config wins over defaults" "$xdg/opencode/skills/toolio/SKILL.md"
+    assert_eq "unused defaults untouched" "$(find "$home" -name SKILL.md)" ""
+    run_auto_skill
+    assert_file_exists "standard config wins over dot directory" "$home/.config/opencode/skills/toolio/SKILL.md"
+    assert_stdout_contains "still one OpenCode destination" "1 skill location"
+}
+
+test_skill_opencode_home_fallback() {
+    mkdir -p "$TEST_DIR/home/.opencode"
+    run_auto_skill
+    assert_rc "OpenCode alone exits 0" 0
+    assert_file_exists "OpenCode home installed" "$TEST_DIR/home/.opencode/skills/toolio/SKILL.md"
+}
+
+test_skill_shared_root_alias() {
+    local home="$TEST_DIR/home"
+    mkdir -p "$home/.agents"
+    run_auto_skill
+    assert_rc "shared config alone exits 0" 0
+    assert_file_exists "shared skill installed" "$home/.agents/skills/toolio/SKILL.md"
+    mkdir -p "$home/.codex"
+    ln -s "$home/.agents/skills" "$home/.codex/skills"
+    run_auto_skill
+    assert_rc "linked skill roots exit 0" 0
+    assert_stdout_contains "alias counted once" "1 skill location: 0 installed, 0 updated, 1 up to date"
+}
+
+test_skill_partial_write_failure() {
+    local home="$TEST_DIR/home"
+    mkdir -p "$home/.claude" "$home/.config/opencode"
+    touch "$home/.claude/skills"
+    run_auto_skill
+    assert_rc "one failed write exits 1" 1
+    assert_file_exists "other root still installed" "$home/.config/opencode/skills/toolio/SKILL.md"
+    assert_stdout_contains "per-location totals" "2 skill locations: 1 installed, 0 updated, 0 up to date, 1 failed"
 }
 
 test_skill_skips_absent_harness_root() {
-    # Only one harness present -- the other must not be conjured into existence
-    local home="$TEST_DIR/single-home"
+    local home="$TEST_DIR/home"
     mkdir -p "$home/.claude"
-    env TEST_DIR="$TEST_DIR" PATH="$SHIM_DIR:/usr/bin:/bin" \
-        HOME="$home" \
-        _GET_TEST_SKILL_URL="https://example.invalid/skills/toolio/SKILL.md" \
-        /bin/bash "$UNDER_TEST" --skill >"$TEST_DIR/stdout" 2>"$TEST_DIR/stderr"
-    printf '%s\n' "$?" > "$TEST_DIR/rc"
+    run_auto_skill
     assert_rc "single-harness install exits 0" 0
     assert_file_exists "present harness installed" "$home/.claude/skills/toolio/SKILL.md"
     if [ -e "$home/.codex" ]; then

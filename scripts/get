@@ -13,8 +13,10 @@
 #   -h, --help   Show help message
 #
 # Environment:
-#   INSTALL_DIR  Override the script install directory (default: ~/.local/bin)
-#   SKILL_DIR    Override the agent-skill root for --skill
+#   INSTALL_DIR          Script install directory (default: ~/.local/bin)
+#   SKILL_DIR            Override the agent-skill root for --skill
+#   OPENCODE_CONFIG_DIR  Custom OpenCode config directory
+#   XDG_CONFIG_HOME      Base for the OpenCode config directory (default: ~/.config)
 #
 # Downloads scripts from https://toolio.sh and installs them to $INSTALL_DIR
 # (default: ~/.local/bin), making them executable. With no arguments, lists
@@ -30,9 +32,6 @@ _get() (
     # The agent skill installed by --skill. Named for the site rather than the
     # repo: a skill directory called "sh" would collide with the shell itself
     local SKILL_NAME="toolio"
-    # Harness skill roots probed when SKILL_DIR is unset. Claude Code and Codex
-    # read the same <name>/SKILL.md layout, so one payload serves both
-    local SKILL_ROOTS="$HOME/.claude/skills $HOME/.codex/skills"
 
     _show_help() {
         local s=""
@@ -65,12 +64,24 @@ OPTIONS
   -s, --skill   Install the toolio agent skill instead of any script
   -h, --help    Show this help message
 ENVIRONMENT
-  INSTALL_DIR   Override the script install directory (default: ~/.local/bin)
-  SKILL_DIR     Agent-skill root for --skill; the skill installs to
-                \$SKILL_DIR/$SKILL_NAME. When unset, every harness root that
-                already exists is used: ~/.claude/skills and ~/.codex/skills
+  INSTALL_DIR          Script install directory (default: ~/.local/bin)
+  SKILL_DIR            Install only to \$SKILL_DIR/$SKILL_NAME, skipping detection
+  OPENCODE_CONFIG_DIR  Custom OpenCode config directory
+  XDG_CONFIG_HOME      Base for OpenCode config (default: ~/.config)
 FILES
-  \$SKILL_DIR/$SKILL_NAME/SKILL.md  The installed skill (--skill)
+  Without SKILL_DIR, --skill installs skills/$SKILL_NAME/SKILL.md under
+  each existing directory below. Linked destinations count once.
+
+  ~/.claude     Claude Code       ~/.codex      Codex
+  ~/.gemini     Gemini CLI        ~/.copilot    GitHub Copilot
+  ~/.cursor     Cursor            ~/.kiro       Kiro
+  ~/.factory    Factory           ~/.pi/agent   Pi
+  ~/.agents     Shared skills
+
+  For OpenCode, $SCRIPT_NAME picks the first existing directory in this order
+    \$OPENCODE_CONFIG_DIR
+    \$XDG_CONFIG_HOME/opencode (default: ~/.config/opencode)
+    ~/.opencode
 EXAMPLES
   # List available scripts
   curl -fsS https://toolio.sh/$SCRIPT_NAME | bash
@@ -88,10 +99,10 @@ EXAMPLES
   curl -fsS https://toolio.sh/$SCRIPT_NAME | bash -s -- --skill
 
   # Install the agent skill into one specific skills root
-  curl -fsS https://toolio.sh/$SCRIPT_NAME | SKILL_DIR=~/.config/skills bash -s -- --skill
+  curl -fsS https://toolio.sh/$SCRIPT_NAME | SKILL_DIR=~/.agents/skills bash -s -- --skill
 EXIT STATUS
-  0   All requested scripts installed/up-to-date (or list printed)
-  1   Some scripts failed (network, write failure)
+  0   All requested scripts or skills installed/up-to-date (or list printed)
+  1   One or more installs failed (network, invalid content, write failure)
   2   Argument error (unknown script/flag, --all with names,
       --skill with --all or names, no skill root found)
   3   Missing dependency (curl)
@@ -250,81 +261,78 @@ EOF
         fi
     }
 
-    # Resolve the skill roots to install into: SKILL_DIR when set (the only
-    # target, no probing), else each harness root that already exists. Probing
-    # rather than mkdir-ing both keeps a ~/.codex tree off a machine that has
-    # never run Codex. Prints one root per line; empty output means none found
+    # Fill the caller's targets array without splitting or globbing paths
     _skill_targets() {
         if [ -n "${SKILL_DIR:-}" ]; then
-            printf '%s\n' "${SKILL_DIR%/}"
+            targets=("${SKILL_DIR%/}")
             return 0
         fi
+        [ -n "${HOME:-}" ] || return 0
+
+        local configs=(
+            "$HOME/.claude" "$HOME/.codex" "$HOME/.agents"
+            "$HOME/.gemini" "$HOME/.copilot" "$HOME/.cursor"
+            "$HOME/.kiro" "$HOME/.factory" "$HOME/.pi/agent"
+        )
+        local config
+        # OpenCode can load several config directories on the same machine
+        for config in "${OPENCODE_CONFIG_DIR:-}" "${XDG_CONFIG_HOME:-$HOME/.config}/opencode" "$HOME/.opencode"; do
+            [ -d "$config" ] || continue
+            configs+=("${config%/}")
+            break
+        done
+
+        local index
         local root
-        for root in $SKILL_ROOTS; do
-            # The harness config dir, not the skills subdir: that is what marks
-            # the harness as present, and skills/ may not exist yet
-            if [ -d "$(dirname "$root")" ]; then
-                printf '%s\n' "$root"
-            fi
+        for config in "${configs[@]}"; do
+            [ -d "$config" ] || continue
+            # Harnesses may link the whole config, the skills root, or one skill
+            for ((index = 0; index < ${#targets[@]}; index++)); do
+                root="${targets[index]}"
+                if [ "$config" -ef "${root%/skills}" ] || [ "$config/skills" -ef "$root" ] \
+                    || [ "$config/skills/$SKILL_NAME" -ef "$root/$SKILL_NAME" ]; then
+                    continue 2
+                fi
+            done
+            targets+=("$config/skills")
         done
     }
 
-    # Install the skill payload into one skills root. Mirrors _install_one's
-    # fetch/validate/compare/atomic-replace flow and sentinel returns, but the
-    # payload is markdown: `bash -n` and chmod +x would both be wrong, so it
-    # validates the frontmatter instead and leaves the file non-executable
+    # Install the validated payload with the same status codes as _install_one
     _install_skill_to() {
-        local root="$1"
-        local url="${_GET_TEST_SKILL_URL:-https://toolio.sh/skills/$SKILL_NAME/SKILL.md}"
-        local dir="$root/$SKILL_NAME"
-        local tmp; tmp="$(mktemp)" || { echo "failed: $SKILL_NAME (mktemp)"; return 1; }
-
-        if ! curl -fsS "$url" -o "$tmp"; then
-            echo "failed: $SKILL_NAME -> $dir (fetch)"
-            rm -f "$tmp"
-            return 1
+        local dir="$1/$SKILL_NAME"
+        local payload="$2"
+        local target="$dir/SKILL.md"
+        if [ -f "$target" ] && cmp -s "$payload" "$target"; then
+            echo "up to date: $SKILL_NAME -> $dir"
+            return 2
         fi
-        # A skill is only loadable with frontmatter naming it, so validate both
-        # rather than trusting a 200 that returned an error page
-        if [ ! -s "$tmp" ] || [ "$(head -1 "$tmp")" != "---" ] \
-            || ! grep -q "^name: $SKILL_NAME\$" "$tmp"; then
-            echo "failed: $SKILL_NAME -> $dir (invalid content)"
-            rm -f "$tmp"
-            return 1
-        fi
-
         if ! mkdir -p "$dir"; then
             echo "failed: $SKILL_NAME -> $dir (mkdir)"
-            rm -f "$tmp"
             return 1
         fi
 
-        local target="$dir/SKILL.md"
-        if [ -e "$target" ] && cmp -s "$tmp" "$target"; then
-            echo "up to date: $SKILL_NAME -> $dir"
-            rm -f "$tmp"
-            return 2  # 2 == up-to-date sentinel, as in _install_one
-        fi
-
+        # Stage beside the target so the rename stays on the same filesystem
         local was_present=0
         [ -e "$target" ] && was_present=1
-        if ! mv "$tmp" "$target"; then
-            echo "failed: $SKILL_NAME -> $dir (mv)"
+        local tmp
+        if ! tmp="$(mktemp "$dir/.SKILL.md.XXXXXXXX")"; then
+            echo "failed: $SKILL_NAME -> $dir (mktemp)"
+            return 1
+        fi
+        if [ -d "$target" ] || ! cp "$payload" "$tmp" || ! chmod 644 "$tmp" || ! mv "$tmp" "$target"; then
+            echo "failed: $SKILL_NAME -> $dir (write)"
             rm -f "$tmp"
             return 1
         fi
-        # mktemp creates 0600; the harness only reads it, but a private-by-default
-        # temp file is surprising for tracked-style content, so widen to 0644
-        chmod 644 "$target" 2>/dev/null || :
         if [ "$was_present" -eq 1 ]; then
             echo "updated: $SKILL_NAME -> $dir"
-            return 3  # 3 == updated sentinel
+            return 3
         fi
         echo "installed: $SKILL_NAME -> $dir"
         return 0
     }
 
-    # Clean up inner functions when returning
     if ! command -v curl >/dev/null 2>&1; then
         _error "curl is required"
         return 3
@@ -374,29 +382,48 @@ EOF
             return 2
         fi
 
-        local targets; targets="$(_skill_targets)"
-        if [ -z "$targets" ]; then
-            _error "No agent skill directory found (looked for $SKILL_ROOTS). Set SKILL_DIR to choose one"
+        local targets=()
+        _skill_targets
+        local n_targets=${#targets[@]}
+        if [ "$n_targets" -eq 0 ]; then
+            _error "No agent skill directory found. Set SKILL_DIR to choose one or run \`$SCRIPT_NAME -h\` for usage"
             return 2
+        fi
+
+        # Validate one download before writing to any harness
+        local url="${_GET_TEST_SKILL_URL:-https://toolio.sh/skills/$SKILL_NAME/SKILL.md}"
+        local payload
+        local failure=""
+        if ! payload="$(mktemp)"; then
+            _error "Failed to create temporary skill file"
+            return 1
+        fi
+        trap 'rm -f "$payload"' EXIT
+        if ! curl -fsS "$url" -o "$payload"; then
+            failure="fetch"
+        elif [ "$(head -1 "$payload")" != "---" ] || ! grep -q "^name: $SKILL_NAME\$" "$payload"; then
+            failure="invalid content"
         fi
 
         local n_installed=0
         local n_updated=0
         local n_up_to_date=0
         local n_failed=0
-        local n_targets=0
         local root
-        while IFS= read -r root; do
-            [ -n "$root" ] || continue
-            n_targets=$((n_targets + 1))
-            _install_skill_to "$root"
+        for root in "${targets[@]}"; do
+            if [ -n "$failure" ]; then
+                echo "failed: $SKILL_NAME -> $root/$SKILL_NAME ($failure)"
+                n_failed=$((n_failed + 1))
+                continue
+            fi
+            _install_skill_to "$root" "$payload"
             case $? in
                 0) n_installed=$((n_installed + 1)) ;;
                 2) n_up_to_date=$((n_up_to_date + 1)) ;;
                 3) n_updated=$((n_updated + 1)) ;;
                 *) n_failed=$((n_failed + 1)) ;;
             esac
-        done <<< "$targets"
+        done
 
         printf '%d skill %s: %d installed, %d updated, %d up to date, %d failed\n' \
             "$n_targets" "$(if [ "$n_targets" -eq 1 ]; then echo location; else echo locations; fi)" \

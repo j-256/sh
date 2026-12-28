@@ -58,7 +58,7 @@ A few of these tools cover tasks where an improvised version is usually subtly w
 
     curl -fsS https://toolio.sh/get | bash -s -- --skill
 
-That installs into every harness present – `~/.claude/skills/toolio/` for Claude Code, `~/.codex/skills/toolio/` for Codex – since both read the same layout. Override the destination with `SKILL_DIR`. It is deliberately narrow: the rest of the catalog is conveniences for a human at a prompt, which an agent can improvise safely.
+`get` detects OpenCode, Claude Code, Codex, and [other supported agents](docs/get.md#installing-the-agent-skill) by their existing config directories. It also checks for the shared `~/.agents` directory. To install just one copy, set `SKILL_DIR` to the skills directory you want.
 
 ## License
 

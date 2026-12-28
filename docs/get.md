@@ -42,21 +42,37 @@ Re-running is the upgrade path. Unchanged files stay put; changed files are repl
 
 ## Installing the agent skill
 
-`--skill` installs the `toolio` agent skill instead of any script. The skill is a routing table for coding agents: it points at the handful of tools here where a hand-rolled version tends to be subtly wrong (SPF resolution, DKIM key extraction, PKCE challenges, and so on) and defers to each script's own `-h` for flags.
+`get --skill` installs the `toolio` agent skill. It helps coding agents choose a script for tasks like SPF resolution, DKIM key extraction, and PKCE challenges. Each script's `-h` supplies the flags. Run `--skill` on its own, without script names or `--all`.
 
     $ get --skill
-    installed: toolio -> /Users/you/.claude/skills/toolio
-    installed: toolio -> /Users/you/.codex/skills/toolio
+    installed: toolio -> /Users/you/.agents/skills/toolio
+    installed: toolio -> /Users/you/.config/opencode/skills/toolio
     2 skill locations: 2 installed, 0 updated, 0 up to date, 0 failed
 
-With no `SKILL_DIR` set, every harness whose config directory already exists gets a copy – `~/.claude/skills/toolio/` for Claude Code and `~/.codex/skills/toolio/` for Codex. Both read the same `<name>/SKILL.md` layout, so one payload serves both, and a harness you don't use is skipped rather than created. If neither is present, `get` exits 2 and names `SKILL_DIR`.
+By default, `get` looks for the config directories below. It downloads the skill once and installs `skills/toolio/SKILL.md` under each existing directory, creating the `skills/toolio` subdirectory as needed. Directories linked to the same destination count once. If no config directory exists, `get` exits 2 before downloading anything.
 
-To install somewhere specific, point `SKILL_DIR` at the skills *root* – the payload lands in a `toolio/` subdirectory of it:
+| Agent | Config directory |
+|-------|------------------|
+| [OpenCode](https://opencode.ai/docs/skills/) | First existing directory among `$OPENCODE_CONFIG_DIR`, `${XDG_CONFIG_HOME:-$HOME/.config}/opencode`, and `~/.opencode` |
+| Shared across compatible agents | `~/.agents` |
+| Claude Code | `~/.claude` |
+| Codex | `~/.codex` |
+| Gemini CLI | `~/.gemini` |
+| GitHub Copilot | `~/.copilot` |
+| Cursor | `~/.cursor` |
+| Kiro | `~/.kiro` |
+| Factory | `~/.factory` |
+| Pi | `~/.pi/agent` |
 
-    SKILL_DIR=~/.config/skills get --skill
-    # -> ~/.config/skills/toolio/SKILL.md
+OpenCode normally uses `~/.config/opencode/skills`. It can also read skills from `~/.claude/skills` and `~/.agents/skills`. The native install works even when OpenCode's compatibility settings disable those paths.
 
-Re-running upgrades in place, same as for scripts. `--skill` is standalone: it cannot be combined with script names or `--all`.
+To skip detection and install one shared copy, set `SKILL_DIR` to the **skills directory**. This works even if the directory doesn't exist yet.
+
+    $ SKILL_DIR=~/.agents/skills get --skill
+    installed: toolio -> /Users/you/.agents/skills/toolio
+    1 skill location: 1 installed, 0 updated, 0 up to date, 0 failed
+
+Re-run the same command to upgrade in place. If a write fails, `get` still tries the remaining locations and reports the totals.
 
 ---
 
@@ -77,14 +93,16 @@ Re-running upgrades in place, same as for scripts. `--skill` is standalone: it c
 | Name | Default | Description |
 |------|---------|-------------|
 | `INSTALL_DIR` | `~/.local/bin` | Directory to install scripts into |
-| `SKILL_DIR` | detected | Agent-skill root for `--skill`; the skill installs to `$SKILL_DIR/toolio`. When unset, each existing harness root is used (`~/.claude/skills`, `~/.codex/skills`) |
+| `SKILL_DIR` | detected | Set this to install only to `$SKILL_DIR/toolio/SKILL.md` |
+| `OPENCODE_CONFIG_DIR` | unset | Prefer this OpenCode config directory if it exists |
+| `XDG_CONFIG_HOME` | `~/.config` | Base directory for `opencode/skills` |
 
 ### Exit codes
 
 | Code | Meaning |
 |------|---------|
-| 0 | All requested scripts installed/up-to-date (or list printed) |
-| 1 | One or more scripts failed (network, write failure) |
+| 0 | All requested scripts or skills installed or up to date, or list printed |
+| 1 | One or more installs failed due to a network error, invalid content, or a write failure |
 | 2 | Argument error: unknown script, bad flag, `--all` combined with names, `--skill` combined with either, or no skill root found |
 | 3 | Missing dependency: `curl` |
 
