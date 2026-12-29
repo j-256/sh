@@ -78,6 +78,8 @@ Copyright (C) 2007 Free Software Foundation, Inc.
 
 Run `npm ci --prefix tools/cover`, `npm exec --prefix tools/cover -- playwright install chromium`, then `make capture-cover`. `make capture-cover ARGS="--output /tmp/toolio-cover.png"` writes a review image. The capture uses Toolio's actual public renderer for a published revision whose `INDEX.md` exactly matches the local catalog. Publish a changed catalog on a topic branch before capturing it locally. Capture fails when the source cannot be verified or the renderer is unavailable.
 
-The cover workflow runs the shell test suite before capture and retains the image as an artifact. Successful main builds publish a changed `docs/screenshots/cover.png` with an image-only commit. Pull requests render without publishing; superseded builds skip publication. A weekly run also picks up changes to the public renderer.
+The cover workflow captures the Toolio catalog on Ubuntu, checks the PNG signature and size, and retains the image as an artifact. Weekly and manual refreshes run entirely on Ubuntu so they can pick up changes to the public renderer without waiting for a macOS runner.
+
+Pushes and pull requests targeting `main` also run the shell suite on macOS when scripts, tests, documentation under `docs/`, the catalog, the Makefile, or the workflow change. If the base commit is unavailable, the suite runs. Publication requires a successful capture and any required shell tests. Only a build for the current `main` commit can publish a changed `docs/screenshots/cover.png` in an image-only commit. Pull requests never publish.
 
 The project cover renders at 4x pixel density without changing its logical viewport. This preserves detail for enlarged previews; small text can still require zooming.

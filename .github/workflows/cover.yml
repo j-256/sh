@@ -13,22 +13,35 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    runs-on: macos-15
+  capture-cover:
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      skip-tests: ${{ steps.changes.outputs.skip-tests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Check shell test inputs
+        id: changes
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if git cat-file -e "$BASE^{commit}" 2>/dev/null &&
+             git diff --quiet "$BASE" HEAD -- scripts/ test/ docs/ INDEX.md Makefile .github/workflows/cover.yml; then
+            echo 'skip-tests=true' >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '24'
-      - run: make test
       - run: npm ci --prefix tools/cover
-      - run: npm exec --prefix tools/cover -- playwright install chromium
+      - run: npm exec --prefix tools/cover -- playwright install --with-deps chromium
       - run: make capture-cover
         env:
           COVER_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+      - run: make test ARGS=meta-docs-cover
       - name: Retain generated project cover
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -37,10 +50,26 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  verify:
+    needs: capture-cover
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'pull_request') &&
+          needs.capture-cover.outputs.skip-tests != 'true' }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: make test
+
   publish-cover:
     name: Publish project cover
-    if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
-    needs: [verify]
+    needs: [capture-cover, verify]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+          needs.capture-cover.result == 'success' &&
+          (needs.verify.result == 'success' || needs.verify.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
